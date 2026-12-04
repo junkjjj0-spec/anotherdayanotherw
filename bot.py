@@ -295,6 +295,8 @@ DIGEST_OPTOUT_FILE = data_path('digest_optout.json')  # NEW: [user_id, ...] -- u
 VOICE_TIME_FILE = data_path('voice_time_together.json')  # NEW: { guild_id: { "id1-id2" (sorted pair): total_seconds_together } } -- for ?twin
 RATE_USAGE_FILE = data_path('rate_usage.json')  # NEW: { user_id: iso_timestamp_of_last_use } -- enforces the 1/day ?rate limit
 BEST_PFP_FILE = data_path('best_pfp_users.json')  # NEW: { user_id: {"set_by":..., "set_at":...} } -- GLOBAL (not per-server) list of users whose avatar always rates a perfect 10/10 via ?rate
+BLOCKED_USERS_FILE = data_path('blocked_users.json')  # { user_id: {...} } -- GLOBAL block list
+WORST_PFP_FILE = data_path('worst_pfp_users.json')    # { user_id: {...} } -- GLOBAL, ?rate always gives 0/10
 ROLE_MENU_CONFIG_FILE = data_path('role_menu_config.json')  # NEW: { guild_id: { category_name: [role_name, ...] } } -- ?setup_roles categories/options, mod-extendable via ?addnewcategory/?addnewsetup
 STORY_SESSIONS_FILE = data_path('story_sessions.json')  # NEW: { thread_id: {...} } -- active ?bnstory roleplay sessions, see the ?bnstory section below
 SCHEDULED_CONTROL_ACTIONS_FILE = data_path('scheduled_control_actions.json')  # NEW: { action_id: {...} } -- delayed/auto-revert actions from the natural-language control channel, see that section below
@@ -449,6 +451,12 @@ if rate_usage is None:
 best_pfp_users = load_data(BEST_PFP_FILE, default={})  # NEW: { user_id: {"set_by":..., "set_at":...} } -- see ?bestpfp
 if best_pfp_users is None:
     best_pfp_users = {}
+blocked_users = load_data(BLOCKED_USERS_FILE, default={})
+if blocked_users is None:
+    blocked_users = {}
+worst_pfp_users = load_data(WORST_PFP_FILE, default={})
+if worst_pfp_users is None:
+    worst_pfp_users = {}
 role_menu_config = load_data(ROLE_MENU_CONFIG_FILE, default={})  # NEW: { guild_id: { category_name: [role_name, ...] } }
 if role_menu_config is None:
     role_menu_config = {}
@@ -2156,6 +2164,9 @@ async def on_message_edit(before, after):
 # --------------------------------------------------------
 @bot.event
 async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
+    if str(payload.user_id) in blocked_users:
+        return
+
     if payload.guild_id is None:
         return
 
@@ -2203,6 +2214,9 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
 async def on_message(message):
     if message.author == bot.user:
         await bot.process_commands(message)
+        return
+
+    if str(message.author.id) in blocked_users:
         return
 
     if message.guild is None:
@@ -6001,6 +6015,29 @@ async def build_rate_response(invoker_id: int, member) -> tuple:
             minutes = remainder // 60
             return None, f"⏳ You can only use `?rate`/`/rate` once per day. Try again in **{hours}h {minutes}m**."
 
+    if str(member.id) in worst_pfp_users:
+        rate_usage[invoker_str] = datetime.now(timezone.utc).isoformat()
+        save_data(rate_usage, RATE_USAGE_FILE)
+        worst_line = random.choice([
+            "Somehow it gets worse the longer you look at it.",
+            "A masterclass in what not to upload.",
+            "The bar was on the floor and this still went under it.",
+            "0/10, no appeal, case closed.",
+        ])
+        embed = discord.Embed(
+            title=f"🖼️ Avatar Rating: {member.name}",
+            description=(
+                "0. **What's literally visible** -- a profile picture, technically.\n"
+                "1. **Identification** -- doesn't matter, it's not helping.\n"
+                "2. **Rating** -- **0/10** 💀\n"
+                f"3. **Description** -- {worst_line}\n"
+                "4. **Suggestion** -- start over."
+            ),
+            color=0x2B2D31
+        )
+        embed.set_thumbnail(url=member.display_avatar.url)
+        return embed, None
+
     # NEW: ?bestpfp -- if the person being rated has been flagged, skip the
     # AI call entirely and always hand back a perfect score. Still consumes
     # the invoker's once-a-day usage like a normal rating would, so it can't
@@ -8285,6 +8322,78 @@ async def wordchain_cmd(ctx, action: str = "status"):
         await ctx.send(f"🔗 Current streak: **{game['length']}**. Next message must start with: **{game['last_word']}**")
 
 
+# --------------------------------------------------------
+# 🚫 GLOBAL BLOCK LIST (?block / ?unblock / ?blocklist) -- owner only
+# --------------------------------------------------------
+# Blocked users can't use ANY prefix command, slash command, or message-based
+# feature of this bot, in every server, until unblocked. Stored by user ID.
+@bot.check
+async def global_block_check(ctx):
+    return str(ctx.author.id) not in blocked_users
+
+async def _blocked_slash_check(interaction: discord.Interaction) -> bool:
+    if str(interaction.user.id) in blocked_users:
+        await interaction.response.send_message("🚫 You're blocked from using this bot.", ephemeral=True)
+        return False
+    return True
+
+bot.tree.interaction_check = _blocked_slash_check
+
+@bot.command(name="block", usage="@user_or_id", help="[Owner only] Blocks a user from using any of this bot's features, everywhere, until ?unblock.")
+async def block_user(ctx, user: discord.User):
+    if ctx.author.name != BOT_TOGGLE_ALLOWED_USERNAME:
+        return await ctx.send("❌ You're not permitted to use this command.")
+    if user.id == ctx.author.id:
+        return await ctx.send("❌ You can't block yourself.")
+    if user.bot:
+        return await ctx.send("❌ Can't block a bot.")
+    if str(user.id) in blocked_users:
+        return await ctx.send(f"❌ {user.mention} is already blocked.")
+    blocked_users[str(user.id)] = {"blocked_by": ctx.author.id, "blocked_at": datetime.now(timezone.utc).isoformat()}
+    save_data(blocked_users, BLOCKED_USERS_FILE)
+    await ctx.send(f"🚫 {user.mention} is now blocked from using this bot everywhere, until you run `?unblock`.")
+
+@bot.command(name="unblock", usage="@user_or_id", help="[Owner only] Removes a user's block.")
+async def unblock_user(ctx, user: discord.User):
+    if ctx.author.name != BOT_TOGGLE_ALLOWED_USERNAME:
+        return await ctx.send("❌ You're not permitted to use this command.")
+    if blocked_users.pop(str(user.id), None) is None:
+        return await ctx.send(f"❌ {user.mention} isn't blocked.")
+    save_data(blocked_users, BLOCKED_USERS_FILE)
+    await ctx.send(f"✅ {user.mention} is unblocked and can use the bot again.")
+
+@bot.command(name="blocklist", help="[Owner only] Shows everyone currently blocked.")
+async def block_list(ctx):
+    if ctx.author.name != BOT_TOGGLE_ALLOWED_USERNAME:
+        return await ctx.send("❌ You're not permitted to use this command.")
+    if not blocked_users:
+        return await ctx.send("📭 Nobody is blocked.")
+    await ctx.send("🚫 **Blocked users:**\n" + "\n".join(f"• <@{uid}> (`{uid}`)" for uid in blocked_users))
+
+# --------------------------------------------------------
+# 💀 WORST PFP (?worstpfp / ?removeworstpfp) -- owner only
+# --------------------------------------------------------
+@bot.command(name="worstpfp", usage="@user", help="[Owner only] Flags a user so ?rate on their avatar always gives 0/10.")
+async def worst_pfp(ctx, member: discord.User):
+    if ctx.author.name != BOT_TOGGLE_ALLOWED_USERNAME:
+        return await ctx.send("❌ You're not permitted to use this command.")
+    if str(member.id) in worst_pfp_users:
+        return await ctx.send(f"❌ {member.mention} is already flagged for a guaranteed 0/10.")
+    if best_pfp_users.pop(str(member.id), None) is not None:
+        save_data(best_pfp_users, BEST_PFP_FILE)  # can't be both
+    worst_pfp_users[str(member.id)] = {"set_by": ctx.author.id, "set_at": datetime.now(timezone.utc).isoformat()}
+    save_data(worst_pfp_users, WORST_PFP_FILE)
+    await ctx.send(f"💀 {member.mention}'s avatar will now always score **0/10** on `?rate`, until you run `?removeworstpfp`.")
+
+@bot.command(name="removeworstpfp", usage="@user", help="[Owner only] Removes the guaranteed-0/10 flag.")
+async def remove_worst_pfp(ctx, member: discord.User):
+    if ctx.author.name != BOT_TOGGLE_ALLOWED_USERNAME:
+        return await ctx.send("❌ You're not permitted to use this command.")
+    if worst_pfp_users.pop(str(member.id), None) is None:
+        return await ctx.send(f"❌ {member.mention} doesn't have the 0/10 flag.")
+    save_data(worst_pfp_users, WORST_PFP_FILE)
+    await ctx.send(f"✅ Removed the 0/10 flag from {member.mention}. `?rate` rates their avatar normally again.")
+
 class HelpView(ui.View):
     def __init__(self, bot, author):
         super().__init__(timeout=300)
@@ -8524,6 +8633,8 @@ class HelpView(ui.View):
         embed.description = "Exclusive for **kanjuubarfiiiii**."
         embed.add_field(name="`?online` / `?idle` / `?dnd`", value="Change the bot's status icon.", inline=False)
         embed.add_field(name="`?offbot [server_id]` / `?onbot [server_id]`", value="[**kanjuubarfiiiii only**, exact username match] Instantly turns the bot off/back on in a server. Run inside the target server (defaults to it), or DM the bot with a server ID to control any server it's in. Posts a 🔴/🟢 announcement in that server when toggled.", inline=False)
+        embed.add_field(name="`?block @user` / `?unblock @user` / `?blocklist`", value="[**kanjuubarfiiiii only**] Blocks a user from every feature of this bot, in every server, until unblocked. Works on anyone, including server owners.", inline=False)
+        embed.add_field(name="`?worstpfp @user` / `?removeworstpfp @user`", value="[**kanjuubarfiiiii only**] Flags a user so `?rate` on their avatar always gives 0/10.", inline=False)
         return embed
 
     def get_bot_identity_page(self, embed):
@@ -8591,6 +8702,9 @@ async def help(ctx):
 async def on_command_error(ctx, error):
     if isinstance(error, commands.CommandNotFound):
         return 
+
+    if isinstance(error, commands.CheckFailure) and str(ctx.author.id) in blocked_users:
+        return
     
     if isinstance(error, commands.MissingRequiredArgument):
         return await ctx.send(f"❌ **Missing Argument:** You are missing a required argument for this command. Usage: `{bot.command_prefix}{ctx.command.name} {ctx.command.usage or ''}`", delete_after=15)
