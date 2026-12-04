@@ -312,7 +312,7 @@ BIRTHDAY_CHANNEL_ID = os.getenv("BIRTHDAY_CHANNEL_ID", "1455502594947551254")
 BIRTHDAY_ROLE_DURATION_SECONDS = 60 * 60 * 24
 GIPHY_API_KEY = os.getenv("GIPHY_API_KEY")
 
-STATUS_COMMAND_OWNERS = {"kanjuubarfiiii", "huh.ashh"}
+STATUS_COMMAND_OWNERS = {"kanjuubarfiiiii"}
 
 KALA_MAJDUR_IMAGE_PATH = "kala_majdur.jpg"
 
@@ -1233,100 +1233,6 @@ async def memory_resurface_loop_error(error):
     print(f"🚨 Memory Resurface Loop Error: {error}")
 
 # --------------------------------------------------------
-# 💀 BACKGROUND TASK: RANDOM BRUTAL ROAST
-# --------------------------------------------------------
-async def find_most_active_channel(guild: discord.Guild) -> Optional[discord.TextChannel]:
-    """Picks whichever text channel had the most recent message, using each
-    channel's last_message_id snowflake timestamp -- no extra API calls
-    needed. Works on any server automatically, no setup required (unlike
-    relying on a single configured/hardcoded channel that only exists on
-    one particular server)."""
-    best_channel = None
-    best_time = None
-    for channel in guild.text_channels:
-        perms = channel.permissions_for(guild.me)
-        if not (perms.view_channel and perms.read_message_history and perms.send_messages):
-            continue
-        if channel.last_message_id is None:
-            continue
-        try:
-            msg_time = discord.utils.snowflake_time(channel.last_message_id)
-        except Exception:
-            continue
-        if best_time is None or msg_time > best_time:
-            best_time = msg_time
-            best_channel = channel
-    return best_channel
-
-@tasks.loop(hours=6.0)
-async def random_roast_loop():
-    """Runs every 6 hours, independently for every server the bot is in --
-    picks a random recent chatter in that server's most active channel and
-    fires off a genuinely savage AI roast based on their ACTUAL recent
-    messages. UPDATED: mods can now turn this off per-server with
-    ?disableroast (see the command below) -- servers that have done so are
-    skipped entirely here. Also skips any server currently turned off via
-    ?offbot."""
-    for guild in bot.guilds:
-        if str(guild.id) in disabled_servers:
-            continue
-        if server_config.get(str(guild.id), {}).get("random_roast_disabled"):
-            continue
-
-        channel = await find_most_active_channel(guild)
-        if not channel:
-            continue
-
-        try:
-            history = [m async for m in channel.history(limit=100) if not m.author.bot and m.content.strip()]
-        except Exception:
-            continue
-
-        by_author = defaultdict(list)
-        for m in history:
-            by_author[m.author.id].append(m.content)
-
-        candidates = {uid: msgs for uid, msgs in by_author.items() if len(msgs) >= 3}
-        if not candidates:
-            continue
-
-        target_id = random.choice(list(candidates.keys()))
-        target_member = guild.get_member(target_id)
-        if not target_member or target_member.bot:
-            continue
-
-        samples = " | ".join(candidates[target_id][-10:])[:700]
-        prompt = (
-            f"Here are real recent messages from a Discord user named {target_member.display_name}:\n{samples}\n\n"
-            "Write ONE brutal, savage, no-holds-barred roast (2-3 sentences), grounded specifically in the "
-            "actual content/vibe/energy of these messages -- reference something concrete from what they "
-            "said. Go hard, be genuinely witty and cutting, like a celebrity comedy roast. Do NOT attack "
-            "their race, ethnicity, religion, sexual orientation, gender identity, disability, or any other "
-            "protected characteristic, and don't use slurs or genuinely hateful language -- roast their "
-            "chat behavior/personality/vibe, not who they are as a person. Output only the roast."
-        )
-        try:
-            roast_text = await asyncio.to_thread(get_groq_text, prompt)
-        except Exception as e:
-            print(f"⚠️ Random roast generation failed: {e}")
-            continue
-
-        embed = discord.Embed(
-            title=f"💀 Random Roast: {target_member.display_name}",
-            description=truncate_text(roast_text.strip(), 1000),
-            color=discord.Color.dark_red()
-        )
-        embed.set_thumbnail(url=target_member.display_avatar.url)
-        try:
-            await channel.send(embed=embed)
-        except Exception as e:
-            print(f"⚠️ Failed to post random roast: {e}")
-
-@random_roast_loop.error
-async def random_roast_loop_error(error):
-    print(f"🚨 Random Roast Loop Error: {error}")
-
-# --------------------------------------------------------
 # 🏆 BACKGROUND TASK: WEEKLY LEADERBOARD
 # --------------------------------------------------------
 @tasks.loop(time=time(hour=0, minute=0, tzinfo=IST_TIMEZONE))
@@ -1856,9 +1762,6 @@ async def on_ready():
 
     if not memory_resurface_loop.is_running():
         memory_resurface_loop.start()
-
-    if not random_roast_loop.is_running():
-        random_roast_loop.start()
 
     if not weekly_leaderboard_announcement.is_running():
         weekly_leaderboard_announcement.start()
@@ -2566,9 +2469,7 @@ async def on_message(message):
             )
 
     content = message.content.lower()
-    if "ashley" in content:
-        await message.channel.send("You wrote the name of the pookiest member 😉")
-    elif "swastik" in content:
+    if "swastik" in content:
         await message.channel.send("ye kon bhadu bkl haryanvi gendu ka naam hai 😡")
 
     if "kala majdur" in content:
@@ -3813,7 +3714,6 @@ async def on_guild_channel_create(channel):
 # below, so it survives a restart just like reminders/timecapsules do.
 CONTROL_ACTIONS = {
     "timeout", "kick", "ban", "warn", "jail", "unjail",
-    "disable_roast", "enable_roast",
     "disable_spam_protection", "enable_spam_protection",
     "lock_channel", "unlock_channel", "purge",
 }
@@ -3834,7 +3734,7 @@ def build_control_prompt(instruction: str) -> str:
         "You are a command parser for a Discord moderation bot's natural-language control channel. "
         "A server administrator will describe what they want done in plain English. Reply with STRICT "
         "JSON only, matching exactly this schema, nothing else, no markdown code fences:\n"
-        '{"action": "<one of: timeout, kick, ban, warn, jail, unjail, disable_roast, enable_roast, '
+        '{"action": "<one of: timeout, kick, ban, warn, jail, unjail, '
         'disable_spam_protection, enable_spam_protection, lock_channel, unlock_channel, purge, unsupported>", '
         '"duration_minutes": <number or null -- how long an EFFECT should last, e.g. a timeout length, or '
         'how long a toggle should stay off before automatically reverting>, '
@@ -3909,18 +3809,6 @@ async def control_action_unjail(guild: discord.Guild, target_member: discord.Mem
     except discord.Forbidden:
         return "❌ I don't have permission to remove that role."
     return f"🔓 Released {target_member.mention} from jail."
-
-async def control_action_disable_roast(guild: discord.Guild) -> str:
-    gid = str(guild.id)
-    server_config.setdefault(gid, {})["random_roast_disabled"] = True
-    save_data(server_config, SERVER_CONFIG_FILE)
-    return "🔇 Random roast disabled."
-
-async def control_action_enable_roast(guild: discord.Guild) -> str:
-    gid = str(guild.id)
-    server_config.setdefault(gid, {})["random_roast_disabled"] = False
-    save_data(server_config, SERVER_CONFIG_FILE)
-    return "🔊 Random roast re-enabled."
 
 async def control_action_disable_spam(guild: discord.Guild, target_channel: Optional[discord.TextChannel], duration_minutes) -> str:
     gid = str(guild.id)
@@ -4022,14 +3910,6 @@ async def perform_control_action(
         return result
     if action == "unjail":
         return await control_action_unjail(guild, target_member)
-    if action == "disable_roast":
-        result = await control_action_disable_roast(guild)
-        if duration_minutes:
-            await schedule_control_action(guild.id, origin_channel_id, "enable_roast", None, None, None, "Auto re-enable", None, duration_minutes, moderator_id)
-            result += f" Re-enabling automatically in {duration_minutes} minute(s)."
-        return result
-    if action == "enable_roast":
-        return await control_action_enable_roast(guild)
     if action == "disable_spam_protection":
         result = await control_action_disable_spam(guild, target_channel, duration_minutes)
         if duration_minutes:
@@ -4164,7 +4044,7 @@ async def set_control_channel(ctx, channel: discord.TextChannel):
         f"• `unjail @user after 10 mins`\n"
         f"• `lock this channel for 30 minutes`\n"
         f"• `warn @user for spamming`\n"
-        f"Supported right now: timeout, kick, ban, warn, jail, unjail, enable/disable random roast, "
+        f"Supported right now: timeout, kick, ban, warn, jail, unjail, "
         f"enable/disable spam protection, lock/unlock a channel, purge messages. Anything else gets a "
         f"'don't know how to do that yet' reply instead of guessing."
     )
@@ -4943,32 +4823,6 @@ async def list_talk_channels(ctx):
     await ctx.send(embed=embed)
 
 # --------------------------------------------------------
-# 💀 RANDOM AMBIENT ROAST TOGGLE (Mods only)
-# --------------------------------------------------------
-@bot.command(name="disableroast", help="[Mods only] Turns off the automatic random roast (posted every ~6 hours) on this server.")
-@commands.has_permissions(manage_guild=True)
-async def disable_random_roast(ctx):
-    gid = str(ctx.guild.id)
-    server_config.setdefault(gid, {})
-    if server_config[gid].get("random_roast_disabled"):
-        return await ctx.send("❌ The random roast is already turned off on this server.")
-    server_config[gid]["random_roast_disabled"] = True
-    save_data(server_config, SERVER_CONFIG_FILE)
-    await ctx.send("🔇 Random roast turned **off** for this server. Use `?enableroast` to turn it back on.")
-    await send_mod_log(ctx.guild, "Random Roast Disabled", "The automatic ~6-hourly random roast has been turned off for this server.", ctx.author)
-
-@bot.command(name="enableroast", help="[Mods only] Turns the automatic random roast back on for this server.")
-@commands.has_permissions(manage_guild=True)
-async def enable_random_roast(ctx):
-    gid = str(ctx.guild.id)
-    if not server_config.get(gid, {}).get("random_roast_disabled"):
-        return await ctx.send("❌ The random roast is already turned on for this server.")
-    server_config[gid]["random_roast_disabled"] = False
-    save_data(server_config, SERVER_CONFIG_FILE)
-    await ctx.send("🔊 Random roast turned back **on** for this server -- expect one every ~6 hours again.")
-    await send_mod_log(ctx.guild, "Random Roast Enabled", "The automatic ~6-hourly random roast has been turned back on for this server.", ctx.author)
-
-# --------------------------------------------------------
 # 🔒 PRIVATE MEMBER CHANNELS (?createpvtchannel)
 # --------------------------------------------------------
 MAX_PRIVATE_CHANNELS_PER_USER = 3
@@ -5282,7 +5136,7 @@ async def say(ctx, *, message: str):
 @bot.command()
 async def online(ctx):
     if ctx.author.name.lower() not in STATUS_COMMAND_OWNERS:
-        return await ctx.send("❌ Only **kanjuubarfiiii** or **huh.ashh** can do this!")
+        return await ctx.send("❌ Only **kanjuubarfiiiii** can do this!")
     global current_bot_status
     current_bot_status = discord.Status.online
     await bot.change_presence(status=current_bot_status, activity=current_bot_activity)
@@ -5291,7 +5145,7 @@ async def online(ctx):
 @bot.command()
 async def dnd(ctx):
     if ctx.author.name.lower() not in STATUS_COMMAND_OWNERS:
-        return await ctx.send("❌ Only **kanjuubarfiiii** or **huh.ashh** can do this!")
+        return await ctx.send("❌ Only **kanjuubarfiiiii** can do this!")
     global current_bot_status
     current_bot_status = discord.Status.do_not_disturb
     await bot.change_presence(status=current_bot_status, activity=current_bot_activity)
@@ -5300,7 +5154,7 @@ async def dnd(ctx):
 @bot.command()
 async def idle(ctx):
     if ctx.author.name.lower() not in STATUS_COMMAND_OWNERS:
-        return await ctx.send("❌ Only **kanjuubarfiiii** or **huh.ashh** can do this!")
+        return await ctx.send("❌ Only **kanjuubarfiiiii** can do this!")
     global current_bot_status
     current_bot_status = discord.Status.idle
     await bot.change_presence(status=current_bot_status, activity=current_bot_activity)
@@ -5309,7 +5163,7 @@ async def idle(ctx):
 # --------------------------------------------------------
 # 🔴 INSTANT PER-SERVER KILL SWITCH (?offbot / ?onbot)
 # --------------------------------------------------------
-BOT_TOGGLE_ALLOWED_USERNAME = "kanjuubarfiiii"  # exact Discord username (@handle) match, nobody else -- case-sensitive, nickname does NOT count
+BOT_TOGGLE_ALLOWED_USERNAME = "kanjuubarfiiiii"  # exact Discord username (@handle) match, nobody else -- case-sensitive, nickname does NOT count
 
 def find_announce_channel(ctx, guild: discord.Guild) -> Optional[discord.abc.Messageable]:
     """Picks where to post the offbot/onbot announcement: the channel the
@@ -5390,7 +5244,7 @@ async def on_bot(ctx, server_id: Optional[int] = None):
         note = "" if announce_channel else " (couldn't find a channel there to announce it in, though)"
         await ctx.send(f"🟢 Bot turned back **on** in **{guild.name}**.{note}")
 
-CHATSBOT_ALLOWED_USERNAMES = {"kanjuubarfiiii"}
+CHATSBOT_ALLOWED_USERNAMES = {"kanjuubarfiiiii"}
 
 # --------------------------------------------------------
 # 📨 ?dmbot -- DM RELAY INTO A SERVER CHANNEL
@@ -8643,7 +8497,6 @@ class HelpView(ui.View):
         embed.add_field(name="`?confess <message>`", value="Posts your message anonymously in the confessions channel -- AI-screened for safety first. Works in a server channel, or DM the bot directly. Requires a mod to run `?setchannel confessions #channel` once.", inline=False)
         embed.add_field(name="Auto-Eulogy", value="When someone leaves for good, an AI-written send-off based on their real stats posts automatically -- requires `?setchannel eulogy #channel`.", inline=False)
         embed.add_field(name="Weekly Digest DM", value="Every active member gets their own AI-written personal recap DMed to them when the weekly leaderboard resets. Opt out with `?digestoptout` (back in with `?digestoptin`).", inline=False)
-        embed.add_field(name="Random Ambient Roast", value="Every 6 hours, on every server independently, the bot picks a random recent chatter in the most active channel and posts a savage, unprompted AI roast grounded in their real messages. No per-user opt-out, but mods can turn it off server-wide with `?disableroast`.", inline=False)
         embed.add_field(name="True Global Rarity", value="`?badges` now shows how many people across EVERY server this bot is in have ever earned each badge -- not just this server.", inline=False)
         return embed
 
@@ -8668,9 +8521,9 @@ class HelpView(ui.View):
 
     def get_owner_page(self, embed):
         embed.title = "👑 Owner Commands"
-        embed.description = "Exclusive for **kanjuubarfiiii** and **huh.ashh** (a couple listed here are kanjuubarfiiii only, see below)."
+        embed.description = "Exclusive for **kanjuubarfiiiii**."
         embed.add_field(name="`?online` / `?idle` / `?dnd`", value="Change the bot's status icon.", inline=False)
-        embed.add_field(name="`?offbot [server_id]` / `?onbot [server_id]`", value="[**kanjuubarfiiii only**, exact username match] Instantly turns the bot off/back on in a server. Run inside the target server (defaults to it), or DM the bot with a server ID to control any server it's in. Posts a 🔴/🟢 announcement in that server when toggled.", inline=False)
+        embed.add_field(name="`?offbot [server_id]` / `?onbot [server_id]`", value="[**kanjuubarfiiiii only**, exact username match] Instantly turns the bot off/back on in a server. Run inside the target server (defaults to it), or DM the bot with a server ID to control any server it's in. Posts a 🔴/🟢 announcement in that server when toggled.", inline=False)
         return embed
 
     def get_bot_identity_page(self, embed):
@@ -8696,7 +8549,6 @@ class HelpView(ui.View):
         embed.add_field(name="`?listtalkchannels`", value="Shows the current `?talk` channel whitelist.", inline=False)
         embed.add_field(name="`?setjailchannel #channel`", value="Sets the jail channel and locks the Jailed role out of every other channel (text + voice). Set the channel's own visibility (hidden from regular members, visible to mods) yourself first.", inline=False)
         embed.add_field(name="`?setcontrolchannel #channel`", value="[Admins only] Designates a channel where plain-English instructions (e.g. `timeout @user for 1 hour`, `unjail @user after 10 mins`) get carried out automatically by an AI parser.", inline=False)
-        embed.add_field(name="`?disableroast` / `?enableroast`", value="Turns the automatic ~6-hourly random roast off/on for this server.", inline=False)
         embed.add_field(name="`?setupsvr` (`?setupserver`)", value="[Admins only] One-shot full server setup -- builds a stylish category/channel layout (entrance, text/media/games/music, voice channels, a hidden staff-only category) and auto-configures every one of the settings above to point at it. Best run on a fresh/empty server.", inline=False)
         return embed
 
