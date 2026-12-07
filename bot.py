@@ -295,6 +295,7 @@ DIGEST_OPTOUT_FILE = data_path('digest_optout.json')  # NEW: [user_id, ...] -- u
 VOICE_TIME_FILE = data_path('voice_time_together.json')  # NEW: { guild_id: { "id1-id2" (sorted pair): total_seconds_together } } -- for ?twin
 RATE_USAGE_FILE = data_path('rate_usage.json')  # NEW: { user_id: iso_timestamp_of_last_use } -- enforces the 1/day ?rate limit
 BEST_PFP_FILE = data_path('best_pfp_users.json')  # NEW: { user_id: {"set_by":..., "set_at":...} } -- GLOBAL (not per-server) list of users whose avatar always rates a perfect 10/10 via ?rate
+STUCK_USERS_FILE = data_path('stuck_users.json')  # { guild_id: { user_id: {...} } } -- ?stickto targets
 BLOCKED_USERS_FILE = data_path('blocked_users.json')  # { user_id: {...} } -- GLOBAL block list
 WORST_PFP_FILE = data_path('worst_pfp_users.json')    # { user_id: {...} } -- GLOBAL, ?rate always gives 0/10
 ROLE_MENU_CONFIG_FILE = data_path('role_menu_config.json')  # NEW: { guild_id: { category_name: [role_name, ...] } } -- ?setup_roles categories/options, mod-extendable via ?addnewcategory/?addnewsetup
@@ -451,6 +452,9 @@ if rate_usage is None:
 best_pfp_users = load_data(BEST_PFP_FILE, default={})  # NEW: { user_id: {"set_by":..., "set_at":...} } -- see ?bestpfp
 if best_pfp_users is None:
     best_pfp_users = {}
+stuck_users = load_data(STUCK_USERS_FILE, default={})
+if stuck_users is None:
+    stuck_users = {}
 blocked_users = load_data(BLOCKED_USERS_FILE, default={})
 if blocked_users is None:
     blocked_users = {}
@@ -8394,6 +8398,207 @@ async def remove_worst_pfp(ctx, member: discord.User):
     save_data(worst_pfp_users, WORST_PFP_FILE)
     await ctx.send(f"✅ Removed the 0/10 flag from {member.mention}. `?rate` rates their avatar normally again.")
 
+# --------------------------------------------------------
+# 🔗 ?stickto -- OWNER-ONLY "ONLY THIS BOT" RESTRICTION + RANDOM ROASTS
+# --------------------------------------------------------
+# IMPORTANT LIMITS (Discord, not this code): a bot can't stop OTHER bots from
+# answering someone. What this does instead:
+#   1. Gives the target a "🔗 Stuck" role with Use Application Commands + Use
+#      External Apps DENIED in every channel -> other bots' slash commands and
+#      user-installed apps stop working for them in this server. (This also
+#      stops THIS bot's own /av /rate /afk for them -- the ?prefix versions
+#      still work.) Members with Administrator, and the server owner, bypass
+#      channel permissions entirely, so they can't be restricted this way.
+#   2. Deletes their messages that look like another bot's prefix command
+#      (like !play, $work, .help). Edit STUCK_EXTRA_TEXT_PREFIXES to add text
+#      prefixes such as ("owo ", "pls ").
+#   3. While they're active, randomly replies with a savage AI comment
+#      (filtered: no protected characteristics, no slurs, skips serious topics).
+STUCK_ROLE_NAME = "🔗 Stuck"
+STUCK_COMMENT_CHANCE = 0.08               # chance per message that the bot roasts them
+STUCK_COMMENT_COOLDOWN_SECONDS = 600      # minimum gap between roasts for the same person
+STUCK_EXTRA_TEXT_PREFIXES = ()            # e.g. ("owo ", "pls ")
+_STUCK_SYMBOL_PREFIX_RE = re.compile(r"^[!$.\-+;,=~%&^>][a-zA-Z]")
+stuck_last_comment = {}  # { (guild_id, user_id): datetime } -- in-memory only
+
+def is_stuck(guild_id, user_id) -> bool:
+    return str(user_id) in stuck_users.get(str(guild_id), {})
+
+async def get_or_create_stuck_role(guild: discord.Guild) -> Optional[discord.Role]:
+    role = discord.utils.get(guild.roles, name=STUCK_ROLE_NAME)
+    if role:
+        return role
+    try:
+        return await guild.create_role(
+            name=STUCK_ROLE_NAME, permissions=discord.Permissions.none(),
+            color=discord.Color.dark_grey(), reason="Auto-created for ?stickto"
+        )
+    except discord.Forbidden:
+        return None
+
+async def apply_stuck_overwrite(channel, role: discord.Role) -> bool:
+    try:
+        await channel.set_permissions(role, use_application_commands=False, use_external_apps=False, reason="?stickto setup")
+        return True
+    except (TypeError, ValueError):
+        # Older discord.py without use_external_apps -- fall back to slash commands only.
+        try:
+            await channel.set_permissions(role, use_application_commands=False, reason="?stickto setup")
+            return True
+        except Exception as e:
+            print(f"⚠️ Stuck overwrite (fallback) failed on {channel.id}: {e}")
+            return False
+    except Exception as e:
+        print(f"⚠️ Stuck overwrite failed on {channel.id}: {e}")
+        return False
+
+@bot.command(name="stickto", usage="@user", help="[Owner only] Restricts a user to ONLY this bot in this server (other bots' commands/apps blocked as far as Discord allows) and roasts them randomly while they're active.")
+@commands.guild_only()
+async def stick_to(ctx, member: discord.Member):
+    if ctx.author.name != BOT_TOGGLE_ALLOWED_USERNAME:
+        return await ctx.send("❌ You're not permitted to use this command.")
+    if member.id == ctx.author.id:
+        return await ctx.send("❌ You can't stick yourself.")
+    if member.bot:
+        return await ctx.send("❌ Can't stick a bot.")
+
+    gid, uid = str(ctx.guild.id), str(member.id)
+    if is_stuck(gid, uid):
+        return await ctx.send(f"❌ {member.mention} is already stuck.")
+
+    role = await get_or_create_stuck_role(ctx.guild)
+    if not role:
+        return await ctx.send("❌ Couldn't create the Stuck role -- I need **Manage Roles**.")
+    try:
+        await member.add_roles(role, reason=f"?stickto by {ctx.author}")
+    except discord.Forbidden:
+        return await ctx.send("❌ I can't assign that role -- my role must be above the Stuck role and above this member's top role.")
+
+    stuck_users.setdefault(gid, {})[uid] = {"set_by": ctx.author.id, "set_at": datetime.now(timezone.utc).isoformat()}
+    save_data(stuck_users, STUCK_USERS_FILE)
+
+    cfg = server_config.setdefault(gid, {})
+    note = ""
+    if not cfg.get("stuck_overwrites_applied"):
+        await ctx.send("⚙️ First-time setup for this server: denying app commands for the Stuck role in every channel. This can take a moment...")
+        ok = fail = 0
+        async with ctx.typing():
+            for ch in ctx.guild.channels:
+                if await apply_stuck_overwrite(ch, role):
+                    ok += 1
+                else:
+                    fail += 1
+                await asyncio.sleep(0.4)
+        if ok > 0:
+            cfg["stuck_overwrites_applied"] = True
+            save_data(server_config, SERVER_CONFIG_FILE)
+        note = f"\nChannel restrictions applied to {ok} channel(s)" + (f", {fail} failed (check my Manage Channels/Roles permissions)." if fail else ".")
+
+    admin_note = "\n⚠️ They have **Administrator**, which bypasses channel permissions -- app commands can't be blocked for them." if member.guild_permissions.administrator or ctx.guild.owner_id == member.id else ""
+    await ctx.send(f"🔗 {member.mention} is now stuck to me. Other bots' slash commands/apps are blocked for them here, other bots' prefix commands get deleted, and I'll roast them now and then.{note}{admin_note}")
+
+@bot.command(name="unstick", usage="@user", help="[Owner only] Releases a user from ?stickto.")
+@commands.guild_only()
+async def unstick(ctx, member: discord.Member):
+    if ctx.author.name != BOT_TOGGLE_ALLOWED_USERNAME:
+        return await ctx.send("❌ You're not permitted to use this command.")
+    gid, uid = str(ctx.guild.id), str(member.id)
+    if stuck_users.get(gid, {}).pop(uid, None) is None:
+        return await ctx.send(f"❌ {member.mention} isn't stuck.")
+    save_data(stuck_users, STUCK_USERS_FILE)
+    role = discord.utils.get(ctx.guild.roles, name=STUCK_ROLE_NAME)
+    if role and role in member.roles:
+        try:
+            await member.remove_roles(role, reason=f"?unstick by {ctx.author}")
+        except discord.Forbidden:
+            await ctx.send("⚠️ Released them, but I couldn't remove the Stuck role -- remove it manually.")
+    stuck_last_comment.pop((ctx.guild.id, member.id), None)
+    await ctx.send(f"✅ {member.mention} is free. Other bots work for them again.")
+
+@bot.command(name="stucklist", help="[Owner only] Shows who's currently stuck in this server.")
+@commands.guild_only()
+async def stuck_list(ctx):
+    if ctx.author.name != BOT_TOGGLE_ALLOWED_USERNAME:
+        return await ctx.send("❌ You're not permitted to use this command.")
+    entries = stuck_users.get(str(ctx.guild.id), {})
+    if not entries:
+        return await ctx.send("📭 Nobody is stuck in this server.")
+    await ctx.send("🔗 **Stuck users:**\n" + "\n".join(f"• <@{uid}>" for uid in entries))
+
+@bot.listen("on_message")
+async def stuck_user_listener(message: discord.Message):
+    if message.guild is None or message.author.bot:
+        return
+    if str(message.guild.id) in disabled_servers:
+        return
+    if str(message.author.id) in globals().get("blocked_users", {}):
+        return
+    if not is_stuck(message.guild.id, message.author.id):
+        return
+
+    text = (message.content or "").strip()
+    if not text or text.startswith(bot.command_prefix):
+        return
+
+    lowered = text.lower()
+    looks_like_other_bot = bool(_STUCK_SYMBOL_PREFIX_RE.match(text)) or any(lowered.startswith(p) for p in STUCK_EXTRA_TEXT_PREFIXES)
+    if looks_like_other_bot:
+        try:
+            await message.delete()
+            await message.channel.send(f"🔗 {message.author.mention}, you're stuck to me. No other bots for you.", delete_after=6)
+        except Exception as e:
+            print(f"⚠️ Couldn't delete stuck user's bot command: {e}")
+        return
+
+    if len(text) < 8 or random.random() > STUCK_COMMENT_CHANCE:
+        return
+    key = (message.guild.id, message.author.id)
+    last = stuck_last_comment.get(key)
+    now = datetime.now(timezone.utc)
+    if last and (now - last).total_seconds() < STUCK_COMMENT_COOLDOWN_SECONDS:
+        return
+    stuck_last_comment[key] = now
+
+    prompt = (
+        f'Here is a message from a Discord user named {message.author.display_name}:\n"{text[:300]}"\n\n'
+        "Write ONE short, savage roast reply (1-2 sentences) aimed at the vibe or content of that message, "
+        "like a comedian roasting a friend. Rules: no slurs; nothing about race, ethnicity, religion, gender, "
+        "sexuality, disability or body/appearance; no threats; nothing about self-harm. If the message mentions "
+        "sadness, grief, health problems, self-harm or any serious personal struggle, reply with exactly SKIP. "
+        "Output only the roast or SKIP."
+    )
+    try:
+        roast = (await asyncio.to_thread(get_groq_text, prompt)).strip()
+    except Exception as e:
+        print(f"⚠️ Stuck roast generation failed: {e}")
+        return
+    if not roast or roast.upper().startswith("SKIP"):
+        return
+    try:
+        await message.reply(truncate_text(roast, 300), mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+    except Exception as e:
+        print(f"⚠️ Couldn't send stuck roast: {e}")
+
+@bot.listen("on_guild_channel_create")
+async def stuck_new_channel_listener(channel):
+    guild = channel.guild
+    if not server_config.get(str(guild.id), {}).get("stuck_overwrites_applied"):
+        return
+    role = discord.utils.get(guild.roles, name=STUCK_ROLE_NAME)
+    if role:
+        await apply_stuck_overwrite(channel, role)
+
+@bot.listen("on_member_join")
+async def stuck_rejoin_listener(member: discord.Member):
+    if not is_stuck(member.guild.id, member.id):
+        return
+    role = discord.utils.get(member.guild.roles, name=STUCK_ROLE_NAME)
+    if role:
+        try:
+            await member.add_roles(role, reason="Still stuck (?stickto) after rejoining")
+        except Exception as e:
+            print(f"⚠️ Couldn't re-apply Stuck role on rejoin: {e}")
+
 class HelpView(ui.View):
     def __init__(self, bot, author):
         super().__init__(timeout=300)
@@ -8635,6 +8840,7 @@ class HelpView(ui.View):
         embed.add_field(name="`?offbot [server_id]` / `?onbot [server_id]`", value="[**kanjuubarfiiiii only**, exact username match] Instantly turns the bot off/back on in a server. Run inside the target server (defaults to it), or DM the bot with a server ID to control any server it's in. Posts a 🔴/🟢 announcement in that server when toggled.", inline=False)
         embed.add_field(name="`?block @user` / `?unblock @user` / `?blocklist`", value="[**kanjuubarfiiiii only**] Blocks a user from every feature of this bot, in every server, until unblocked. Works on anyone, including server owners.", inline=False)
         embed.add_field(name="`?worstpfp @user` / `?removeworstpfp @user`", value="[**kanjuubarfiiiii only**] Flags a user so `?rate` on their avatar always gives 0/10.", inline=False)
+        embed.add_field(name="`?stickto @user` / `?unstick @user` / `?stucklist`", value="[**kanjuubarfiiiii only**] Restricts a user to only this bot in this server (other bots' slash commands/apps blocked, their prefix commands deleted) and randomly roasts them while they're active.", inline=False)
         return embed
 
     def get_bot_identity_page(self, embed):
