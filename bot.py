@@ -2238,9 +2238,9 @@ async def on_message(message):
                 else:
                     try:
                         if message.content.strip():
-                            await relay_channel.send(message.content)
+                            await relay_channel.send(message.content, allowed_mentions=discord.AllowedMentions.none())
                         for attachment in message.attachments:
-                            await relay_channel.send(attachment.url)
+                            await relay_channel.send(attachment.url, allowed_mentions=discord.AllowedMentions.none())
                         if message.content.strip() or message.attachments:
                             await message.add_reaction("📨")
                     except discord.Forbidden:
@@ -2452,7 +2452,7 @@ async def on_message(message):
         user_id = str(message.author.id)
         if guild_id not in message_counts: message_counts[guild_id] = {}
         message_counts[guild_id][user_id] = message_counts[guild_id].get(user_id, 0) + 1
-        save_data(message_counts, MESSAGES_FILE)
+        message_counts_dirty[0] = True
 
         update_server_mood(message.guild.id, message)
 
@@ -8599,6 +8599,1373 @@ async def stuck_rejoin_listener(member: discord.Member):
         except Exception as e:
             print(f"⚠️ Couldn't re-apply Stuck role on rejoin: {e}")
 
+# --------------------------------------------------------
+# 🧩 PACK 1: FUN & INFO COMMANDS  (PACK1_INSTALLED)
+# --------------------------------------------------------
+SOCIAL_COUNTS_FILE = data_path("social_counts.json")
+social_counts = load_data(SOCIAL_COUNTS_FILE, default={}) or {}
+
+# Message counts used to be saved on EVERY message. Now they're flagged dirty
+# and flushed every 30 seconds (the patch swaps the per-message save for a flag).
+message_counts_dirty = [False]
+
+@tasks.loop(seconds=30)
+async def flush_message_counts_loop():
+    if message_counts_dirty[0]:
+        message_counts_dirty[0] = False
+        save_data(message_counts, MESSAGES_FILE)
+
+@bot.listen("on_ready")
+async def _pack1_on_ready():
+    if not flush_message_counts_loop.is_running():
+        flush_message_counts_loop.start()
+
+# ---------------- ?ask ----------------
+@bot.command(name="ask", usage="<question>", help="One-shot AI answer (separate from ?talk, no memory). Has a Hinglish toggle.")
+async def ask_cmd(ctx, *, question: str):
+    prompt = "Answer this question clearly and concisely (under 150 words):\n" + question[:1500]
+    async with ctx.typing():
+        try:
+            response = await asyncio.to_thread(get_groq_text, prompt)
+        except Exception as e:
+            print(f"🚨 ?ask error: {e}")
+            return await ctx.send("❌ Couldn't get an answer right now, try again in a bit.")
+
+    def build_embed(text):
+        embed = discord.Embed(title="🤖 Answer", description=truncate_text(text, 4000), color=discord.Color.blurple())
+        embed.set_footer(text=f"Asked by {ctx.author.display_name}")
+        return embed
+
+    view = LanguageToggleView(prompt, build_embed)
+    sent = await ctx.send(embed=build_embed(response.strip()), view=view)
+    view.message = sent
+
+# ---------------- ?hug / ?slap / ?pat ----------------
+SOCIAL_ACTIONS = {
+    "hug": ("🤗", "hugs", "hugged"),
+    "slap": ("👋", "slaps", "slapped"),
+    "pat": ("🫳", "pats", "patted"),
+}
+
+async def get_action_gif(action: str) -> Optional[str]:
+    session = bot.http_session
+    if not (GIPHY_API_KEY and session):
+        return None
+    try:
+        async with session.get(
+            "https://api.giphy.com/v1/gifs/random",
+            params={"api_key": GIPHY_API_KEY, "tag": "anime " + action, "rating": "pg"},
+            timeout=aiohttp.ClientTimeout(total=10),
+        ) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                inner = data.get("data")
+                if isinstance(inner, dict):
+                    return inner.get("images", {}).get("original", {}).get("url")
+    except Exception as e:
+        print(f"⚠️ Giphy action gif failed: {e}")
+    return None
+
+async def do_social_action(ctx, member, action: str):
+    emoji, verb, past = SOCIAL_ACTIONS[action]
+    if member is None:
+        return await ctx.send(f"❌ Mention someone. Usage: `?{action} @user`")
+    if member.id == ctx.author.id:
+        return await ctx.send(f"❌ You can't {action} yourself... find a friend. 🥲")
+    counts = social_counts.setdefault(str(ctx.author.id), {})
+    counts[action] = counts.get(action, 0) + 1
+    save_data(social_counts, SOCIAL_COUNTS_FILE)
+    gif = await get_action_gif(action)
+    embed = discord.Embed(
+        description=f"{emoji} **{ctx.author.display_name}** {verb} **{member.display_name}**!",
+        color=discord.Color.pink(),
+    )
+    embed.set_footer(text=f"{ctx.author.display_name} has {past} people {counts[action]} time(s) in total")
+    if gif:
+        embed.set_image(url=gif)
+    await ctx.send(embed=embed)
+
+@bot.command(name="hug", usage="@user", help="Hug someone (with a GIF and a running counter).")
+async def hug_cmd(ctx, member: discord.Member = None):
+    await do_social_action(ctx, member, "hug")
+
+@bot.command(name="slap", usage="@user", help="Slap someone (with a GIF and a running counter).")
+async def slap_cmd(ctx, member: discord.Member = None):
+    await do_social_action(ctx, member, "slap")
+
+@bot.command(name="pat", usage="@user", help="Pat someone (with a GIF and a running counter).")
+async def pat_cmd(ctx, member: discord.Member = None):
+    await do_social_action(ctx, member, "pat")
+
+# ---------------- ?8ball / ?choose ----------------
+EIGHTBALL_ANSWERS = [
+    "It is certain.", "Without a doubt.", "Yes, definitely.", "Most likely.", "Signs point to yes.",
+    "Reply hazy, try again.", "Ask again later.", "Better not tell you now.", "Cannot predict now.",
+    "Don't count on it.", "My reply is no.", "Very doubtful.", "Outlook not so good.",
+]
+
+@bot.command(name="8ball", aliases=["eightball"], usage="<question>", help="Ask the magic 8-ball.")
+async def eight_ball(ctx, *, question: str):
+    embed = discord.Embed(title="🎱 Magic 8-Ball", color=discord.Color.dark_purple())
+    embed.add_field(name="Question", value=truncate_text(question, 500), inline=False)
+    embed.add_field(name="Answer", value=random.choice(EIGHTBALL_ANSWERS), inline=False)
+    await ctx.send(embed=embed)
+
+@bot.command(name="choose", usage="a | b | c", help="Picks one option for you. Separate options with | or commas.")
+async def choose_cmd(ctx, *, options: str):
+    separator = "|" if "|" in options else ","
+    choices = [c.strip() for c in options.split(separator) if c.strip()]
+    if len(choices) < 2:
+        return await ctx.send("❌ Give me at least 2 options, e.g. `?choose pizza | burger | pasta`")
+    await ctx.send(f"🤔 I choose... **{truncate_text(random.choice(choices), 200)}**")
+
+# ---------------- ?birthdays ----------------
+def _next_birthday(day: int, month: int, today):
+    for year in (today.year, today.year + 1):
+        try:
+            candidate = datetime(year, month, day).date()
+        except ValueError:  # Feb 29 in a non-leap year
+            candidate = datetime(year, 3, 1).date()
+        if candidate >= today:
+            return candidate
+    return None
+
+@bot.command(name="birthdays", aliases=["bdays"], help="Shows the next upcoming birthdays in this server.")
+@commands.guild_only()
+async def upcoming_birthdays(ctx):
+    today = datetime.now(IST_TIMEZONE).date()
+    rows = []
+    for uid_str, b in birthdays.items():
+        member = ctx.guild.get_member(int(uid_str))
+        if not member or member.bot:
+            continue
+        try:
+            nxt = _next_birthday(b["day"], b["month"], today)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if nxt:
+            rows.append(((nxt - today).days, member, nxt))
+    if not rows:
+        return await ctx.send("📭 Nobody in this server has registered a birthday yet. Use `?addbday <day> <month> <year>`.")
+    rows.sort(key=lambda r: r[0])
+    lines = []
+    for days, member, nxt in rows[:10]:
+        when = "**today!** 🎉" if days == 0 else ("tomorrow" if days == 1 else f"in {days} days")
+        lines.append(f"🎂 **{member.display_name}**: {nxt.strftime('%d %b')} ({when})")
+    embed = discord.Embed(title="🎂 Upcoming Birthdays", description="\n".join(lines), color=discord.Color.magenta())
+    await ctx.send(embed=embed)
+
+# ---------------- ?serverinfo / ?roleinfo ----------------
+@bot.command(name="serverinfo", aliases=["si"], help="Shows info about this server.")
+@commands.guild_only()
+async def server_info(ctx):
+    g = ctx.guild
+    humans = sum(1 for m in g.members if not m.bot)
+    bots_count = sum(1 for m in g.members if m.bot)
+    embed = discord.Embed(title=g.name, color=discord.Color.blurple())
+    if g.icon:
+        embed.set_thumbnail(url=g.icon.url)
+    owner_text = g.owner.mention if g.owner else f"<@{g.owner_id}>"
+    embed.add_field(name="👑 Owner", value=owner_text, inline=True)
+    embed.add_field(name="📅 Created", value=f"<t:{int(g.created_at.timestamp())}:D> (<t:{int(g.created_at.timestamp())}:R>)", inline=True)
+    embed.add_field(name="👥 Members", value=f"{humans} humans, {bots_count} bots", inline=True)
+    embed.add_field(name="💬 Channels", value=f"{len(g.text_channels)} text, {len(g.voice_channels)} voice, {len(g.categories)} categories", inline=True)
+    embed.add_field(name="🎭 Roles", value=str(len(g.roles)), inline=True)
+    embed.add_field(name="😀 Emojis", value=str(len(g.emojis)), inline=True)
+    embed.add_field(name="🚀 Boosts", value=f"Level {g.premium_tier} ({g.premium_subscription_count} boosts)", inline=True)
+    embed.set_footer(text=f"ID: {g.id}")
+    await ctx.send(embed=embed)
+
+@bot.command(name="roleinfo", aliases=["ri"], usage="@role", help="Shows info about a role.")
+@commands.guild_only()
+async def role_info(ctx, *, role: discord.Role):
+    key_perms = ["administrator", "manage_guild", "manage_roles", "manage_channels", "kick_members",
+                 "ban_members", "manage_messages", "mention_everyone", "moderate_members"]
+    held = [p.replace("_", " ").title() for p in key_perms if getattr(role.permissions, p)]
+    members = role.members
+    preview = ", ".join(m.mention for m in members[:10]) + (f" and {len(members) - 10} more" if len(members) > 10 else "")
+    embed = discord.Embed(title=f"🎭 {role.name}", color=role.color)
+    embed.add_field(name="Members", value=str(len(members)), inline=True)
+    embed.add_field(name="Color", value=str(role.color), inline=True)
+    embed.add_field(name="Position", value=str(role.position), inline=True)
+    embed.add_field(name="Mentionable", value="Yes" if role.mentionable else "No", inline=True)
+    embed.add_field(name="Created", value=f"<t:{int(role.created_at.timestamp())}:D>", inline=True)
+    embed.add_field(name="Key permissions", value=", ".join(held) if held else "None", inline=False)
+    if members:
+        embed.add_field(name="Who has it", value=truncate_text(preview, 1000), inline=False)
+    embed.set_footer(text=f"ID: {role.id}")
+    await ctx.send(embed=embed)
+
+# ---------------- ?compliment ----------------
+@bot.command(name="compliment", usage="[@user]", help="AI writes a genuine, personalized compliment (the wholesome version of ?roast).")
+@commands.guild_only()
+async def compliment_cmd(ctx, member: discord.Member = None):
+    member = member or ctx.author
+    context = _birthday_context(member, ctx.guild)
+    prompt = (
+        "Write a short, warm, genuine compliment (2-3 sentences) for a Discord user based on this context "
+        f"about their server activity:\n{context}\n"
+        "Make it specific and heartfelt, not generic, with a couple of emojis. Mention their name. "
+        "Output only the compliment, nothing else."
+    )
+    async with ctx.typing():
+        try:
+            response = await asyncio.to_thread(get_groq_text, prompt)
+        except Exception as e:
+            print(f"🚨 Compliment error: {e}")
+            return await ctx.send("❌ Couldn't think of a compliment right now (rude of me).")
+
+    def build_embed(text):
+        embed = discord.Embed(title=f"💖 For {member.display_name}", description=truncate_text(text, 2000), color=discord.Color.pink())
+        embed.set_thumbnail(url=member.display_avatar.url)
+        return embed
+
+    view = LanguageToggleView(prompt, build_embed)
+    sent = await ctx.send(embed=build_embed(response.strip()), view=view)
+    view.message = sent
+
+# --------------------------------------------------------
+# 🪙 PACK 2: ECONOMY, SHOP, GIVEAWAYS, LEVELS, STARBOARD, TRIVIA  (PACK2_INSTALLED)
+# --------------------------------------------------------
+ECONOMY_FILE = data_path("economy.json")
+XP_FILE = data_path("xp.json")
+GIVEAWAYS_FILE = data_path("giveaways.json")
+STARBOARD_POSTS_FILE = data_path("starboard_posts.json")
+TRIVIA_SCORES_FILE = data_path("trivia_scores.json")
+
+economy = load_data(ECONOMY_FILE, default={}) or {}            # { guild_id: { user_id: {coins, last_daily, streak} } }
+xp_data = load_data(XP_FILE, default={}) or {}                 # { guild_id: { user_id: {xp} } }
+giveaways = load_data(GIVEAWAYS_FILE, default={}) or {}        # { message_id: {...} }
+starboard_posts = load_data(STARBOARD_POSTS_FILE, default={}) or {}  # { guild_id: { message_id: starboard_message_id } }
+trivia_scores = load_data(TRIVIA_SCORES_FILE, default={}) or {}      # { guild_id: { user_id: points } }
+
+eco_dirty = [False]
+xp_dirty = [False]
+eco_cooldowns = {}   # (guild_id, user_id) -> last time they earned chat coins
+xp_cooldowns = {}    # (guild_id, user_id) -> last time they earned chat XP
+eco_vc_join = {}     # (guild_id, user_id) -> when they joined voice
+
+def save_economy():
+    save_data(economy, ECONOMY_FILE)
+
+def save_giveaways():
+    save_data(giveaways, GIVEAWAYS_FILE)
+
+def eco_user(guild_id, user_id) -> dict:
+    return economy.setdefault(str(guild_id), {}).setdefault(str(user_id), {"coins": 0, "last_daily": None, "streak": 0})
+
+def add_coins(guild_id, user_id, amount: int):
+    u = eco_user(guild_id, user_id)
+    u["coins"] = max(0, u["coins"] + int(amount))
+    eco_dirty[0] = True
+
+@tasks.loop(seconds=30)
+async def pack2_flush_loop():
+    if eco_dirty[0]:
+        eco_dirty[0] = False
+        save_data(economy, ECONOMY_FILE)
+    if xp_dirty[0]:
+        xp_dirty[0] = False
+        save_data(xp_data, XP_FILE)
+
+# ---------------- XP / LEVELS ----------------
+def level_for_xp(xp: int) -> int:
+    return int((xp / 100) ** 0.5)
+
+def xp_for_level(level: int) -> int:
+    return level * level * 100
+
+async def grant_xp(message: discord.Message, amount: int):
+    gid, uid = str(message.guild.id), str(message.author.id)
+    u = xp_data.setdefault(gid, {}).setdefault(uid, {"xp": 0})
+    old_level = level_for_xp(u["xp"])
+    u["xp"] += amount
+    xp_dirty[0] = True
+    new_level = level_for_xp(u["xp"])
+    if new_level <= old_level:
+        return
+    earned = []
+    rewards = server_config.get(gid, {}).get("level_roles", {})
+    for lvl_str, role_id in rewards.items():
+        if int(lvl_str) <= new_level:
+            role = message.guild.get_role(int(role_id))
+            if role and role not in message.author.roles:
+                try:
+                    await message.author.add_roles(role, reason=f"Reached level {new_level}")
+                    earned.append(role.mention)
+                except Exception as e:
+                    print(f"⚠️ Couldn't give level role: {e}")
+    text = f"🎉 {message.author.mention} reached **level {new_level}**!"
+    if earned:
+        text += " Unlocked: " + ", ".join(earned)
+    try:
+        await message.channel.send(text, allowed_mentions=discord.AllowedMentions(users=[message.author]))
+    except Exception:
+        pass
+
+@bot.listen("on_message")
+async def pack2_message_listener(message: discord.Message):
+    if message.guild is None or message.author.bot:
+        return
+    if str(message.guild.id) in disabled_servers:
+        return
+    if str(message.author.id) in globals().get("blocked_users", {}):
+        return
+    if message.content.startswith(bot.command_prefix):
+        return
+    now = datetime.now(timezone.utc)
+    key = (message.guild.id, message.author.id)
+
+    last = eco_cooldowns.get(key)
+    if not last or (now - last).total_seconds() >= 30:
+        eco_cooldowns[key] = now
+        add_coins(message.guild.id, message.author.id, random.randint(1, 3))
+
+    last = xp_cooldowns.get(key)
+    if not last or (now - last).total_seconds() >= 60:
+        xp_cooldowns[key] = now
+        await grant_xp(message, random.randint(15, 25))
+
+@bot.listen("on_voice_state_update")
+async def pack2_voice_listener(member, before, after):
+    if member.bot:
+        return
+    key = (member.guild.id, member.id)
+    now = datetime.now(timezone.utc)
+    if before.channel is not None and before.channel != after.channel:
+        joined = eco_vc_join.pop(key, None)
+        if joined and before.channel != member.guild.afk_channel:
+            minutes = int((now - joined).total_seconds() // 60)
+            if minutes > 0:
+                add_coins(member.guild.id, member.id, min(minutes, 120))
+    if after.channel is not None and before.channel != after.channel:
+        eco_vc_join[key] = now
+
+@bot.command(name="rank", aliases=["level"], usage="[@user]", help="Shows your level, XP and server rank.")
+@commands.guild_only()
+async def rank_cmd(ctx, member: discord.Member = None):
+    member = member or ctx.author
+    gid = str(ctx.guild.id)
+    xp = xp_data.get(gid, {}).get(str(member.id), {}).get("xp", 0)
+    level = level_for_xp(xp)
+    cur, nxt = xp_for_level(level), xp_for_level(level + 1)
+    filled = int(((xp - cur) / (nxt - cur)) * 10)
+    bar = "🟩" * filled + "⬜" * (10 - filled)
+    ranking = sorted(xp_data.get(gid, {}).items(), key=lambda kv: kv[1]["xp"], reverse=True)
+    pos = next((i + 1 for i, (u, _) in enumerate(ranking) if u == str(member.id)), None)
+    embed = discord.Embed(title=f"📈 {member.display_name}", color=discord.Color.green())
+    embed.add_field(name="Level", value=str(level), inline=True)
+    embed.add_field(name="XP", value=f"{xp} / {nxt}", inline=True)
+    embed.add_field(name="Rank", value=f"#{pos}" if pos else "Unranked", inline=True)
+    embed.add_field(name="Progress", value=bar, inline=False)
+    embed.set_thumbnail(url=member.display_avatar.url)
+    await ctx.send(embed=embed)
+
+@bot.command(name="levels", aliases=["xplb"], help="Top 10 members by XP.")
+@commands.guild_only()
+async def levels_cmd(ctx):
+    ranking = sorted(xp_data.get(str(ctx.guild.id), {}).items(), key=lambda kv: kv[1]["xp"], reverse=True)
+    trophies = {0: "🥇", 1: "🥈", 2: "🥉"}
+    lines = []
+    for uid, data in ranking:
+        member = ctx.guild.get_member(int(uid))
+        if not member or member.bot:
+            continue
+        lines.append(f"{trophies.get(len(lines), '#' + str(len(lines) + 1))} **{member.display_name}**: level {level_for_xp(data['xp'])} ({data['xp']} XP)")
+        if len(lines) >= 10:
+            break
+    if not lines:
+        return await ctx.send("📭 Nobody has any XP yet. Start chatting!")
+    await ctx.send(embed=discord.Embed(title="📈 XP Leaderboard", description="\n".join(lines), color=discord.Color.green()))
+
+@bot.command(name="levelrole", usage="<level> @role", help="[Admins only] Gives a role automatically when someone reaches a level.")
+@commands.has_permissions(administrator=True)
+@commands.guild_only()
+async def level_role_cmd(ctx, level: int, role: discord.Role):
+    if level < 1 or level > 200:
+        return await ctx.send("❌ Level must be between 1 and 200.")
+    if role.position >= ctx.guild.me.top_role.position:
+        return await ctx.send("❌ That role is above my highest role, so I couldn't give it out. Move my role higher first.")
+    server_config.setdefault(str(ctx.guild.id), {}).setdefault("level_roles", {})[str(level)] = role.id
+    save_data(server_config, SERVER_CONFIG_FILE)
+    await ctx.send(f"✅ Members reaching **level {level}** will now get {role.mention}.", allowed_mentions=discord.AllowedMentions.none())
+
+@bot.command(name="removelevelrole", usage="<level>", help="[Admins only] Removes a level reward role.")
+@commands.has_permissions(administrator=True)
+@commands.guild_only()
+async def remove_level_role_cmd(ctx, level: int):
+    rewards = server_config.get(str(ctx.guild.id), {}).get("level_roles", {})
+    if rewards.pop(str(level), None) is None:
+        return await ctx.send(f"❌ No reward is set for level {level}.")
+    save_data(server_config, SERVER_CONFIG_FILE)
+    await ctx.send(f"✅ Removed the level {level} reward.")
+
+@bot.command(name="levelroles", help="Shows the level reward roles for this server.")
+@commands.guild_only()
+async def level_roles_cmd(ctx):
+    rewards = server_config.get(str(ctx.guild.id), {}).get("level_roles", {})
+    if not rewards:
+        return await ctx.send("📭 No level rewards set. Admins can add one with `?levelrole <level> @role`.")
+    lines = [f"Level **{lvl}** → <@&{rid}>" for lvl, rid in sorted(rewards.items(), key=lambda kv: int(kv[0]))]
+    await ctx.send(embed=discord.Embed(title="🏅 Level Rewards", description="\n".join(lines), color=discord.Color.gold()), allowed_mentions=discord.AllowedMentions.none())
+
+# ---------------- COINS ----------------
+@bot.command(name="daily", help="Claim your daily coins. Claim on consecutive days for a streak bonus.")
+@commands.guild_only()
+async def daily_cmd(ctx):
+    u = eco_user(ctx.guild.id, ctx.author.id)
+    now = datetime.now(timezone.utc)
+    streak = 1
+    if u["last_daily"]:
+        elapsed = (now - datetime.fromisoformat(u["last_daily"])).total_seconds()
+        if elapsed < 20 * 3600:
+            remaining = int(20 * 3600 - elapsed)
+            return await ctx.send(f"⏳ You already claimed. Come back in **{remaining // 3600}h {(remaining % 3600) // 60}m**.")
+        streak = u["streak"] + 1 if elapsed < 48 * 3600 else 1
+    reward = 100 + 10 * min(streak - 1, 10)
+    u["coins"] += reward
+    u["streak"] = streak
+    u["last_daily"] = now.isoformat()
+    save_economy()
+    await ctx.send(f"💰 {ctx.author.mention} claimed **{reward}** coins! 🔥 Streak: **{streak}** day(s). Balance: **{u['coins']}**")
+
+@bot.command(name="balance", aliases=["bal", "coins"], usage="[@user]", help="Shows your coin balance.")
+@commands.guild_only()
+async def balance_cmd(ctx, member: discord.Member = None):
+    member = member or ctx.author
+    u = eco_user(ctx.guild.id, member.id)
+    embed = discord.Embed(title=f"🪙 {member.display_name}'s Wallet", color=discord.Color.gold())
+    embed.add_field(name="Coins", value=str(u["coins"]), inline=True)
+    embed.add_field(name="Daily streak", value=str(u["streak"]), inline=True)
+    embed.set_thumbnail(url=member.display_avatar.url)
+    await ctx.send(embed=embed)
+
+@bot.command(name="pay", usage="@user <amount>", help="Send coins to another member.")
+@commands.guild_only()
+async def pay_cmd(ctx, member: discord.Member, amount: int):
+    if member.bot or member.id == ctx.author.id:
+        return await ctx.send("❌ Pick a different (real) member.")
+    if amount < 1:
+        return await ctx.send("❌ Amount must be at least 1.")
+    sender = eco_user(ctx.guild.id, ctx.author.id)
+    if sender["coins"] < amount:
+        return await ctx.send(f"❌ You only have **{sender['coins']}** coins.")
+    receiver = eco_user(ctx.guild.id, member.id)
+    sender["coins"] -= amount
+    receiver["coins"] += amount
+    save_economy()
+    await ctx.send(f"💸 {ctx.author.mention} sent **{amount}** coins to {member.mention}!")
+
+@bot.command(name="richest", aliases=["coinlb", "baltop"], help="Top 10 richest members.")
+@commands.guild_only()
+async def richest_cmd(ctx):
+    ranking = sorted(economy.get(str(ctx.guild.id), {}).items(), key=lambda kv: kv[1]["coins"], reverse=True)
+    trophies = {0: "🥇", 1: "🥈", 2: "🥉"}
+    lines = []
+    for uid, data in ranking:
+        member = ctx.guild.get_member(int(uid))
+        if not member or member.bot or data["coins"] <= 0:
+            continue
+        lines.append(f"{trophies.get(len(lines), '#' + str(len(lines) + 1))} **{member.display_name}**: {data['coins']} 🪙")
+        if len(lines) >= 10:
+            break
+    if not lines:
+        return await ctx.send("📭 Nobody has any coins yet. Try `?daily`!")
+    await ctx.send(embed=discord.Embed(title="🪙 Richest Members", description="\n".join(lines), color=discord.Color.gold()))
+
+@bot.command(name="addcoins", usage="@user <amount>", help="[Mods only] Gives coins to a member.")
+@commands.has_permissions(manage_guild=True)
+@commands.guild_only()
+async def addcoins_cmd(ctx, member: discord.Member, amount: int):
+    if amount < 1:
+        return await ctx.send("❌ Amount must be at least 1.")
+    add_coins(ctx.guild.id, member.id, amount)
+    save_economy()
+    await ctx.send(f"✅ Gave **{amount}** coins to {member.mention}.")
+    await send_mod_log(ctx.guild, "Coins Added", f"**User:** {member.mention}\n**Amount:** {amount}", ctx.author)
+
+@bot.command(name="takecoins", usage="@user <amount>", help="[Mods only] Removes coins from a member.")
+@commands.has_permissions(manage_guild=True)
+@commands.guild_only()
+async def takecoins_cmd(ctx, member: discord.Member, amount: int):
+    if amount < 1:
+        return await ctx.send("❌ Amount must be at least 1.")
+    add_coins(ctx.guild.id, member.id, -amount)
+    save_economy()
+    await ctx.send(f"✅ Took up to **{amount}** coins from {member.mention}.")
+    await send_mod_log(ctx.guild, "Coins Removed", f"**User:** {member.mention}\n**Amount:** {amount}", ctx.author)
+
+# ---------------- SHOP ----------------
+SHOP_ITEMS = {
+    "color": {"price": 500, "desc": "A custom-colored role for 24 hours. Usage: `?buy color [#hex]`"},
+    "nick": {"price": 300, "desc": "Change your nickname for 24 hours. Usage: `?buy nick <new name>`"},
+    "curse": {"price": 400, "desc": "Slap a silly cursed role on someone for 1 hour. Usage: `?buy curse @user`"},
+}
+
+@bot.command(name="shop", help="Shows what you can spend coins on.")
+async def shop_cmd(ctx):
+    embed = discord.Embed(title="🛒 Coin Shop", description="Buy with `?buy <item>`", color=discord.Color.orange())
+    for name, item in SHOP_ITEMS.items():
+        embed.add_field(name=f"{name} -- {item['price']} 🪙", value=item["desc"], inline=False)
+    await ctx.send(embed=embed)
+
+@bot.command(name="buy", usage="<item> [options]", help="Buy something from the shop.")
+@commands.guild_only()
+async def buy_cmd(ctx, item: str, *, args: str = ""):
+    item = item.lower()
+    if item not in SHOP_ITEMS:
+        return await ctx.send(f"❌ Unknown item. Items: {', '.join(SHOP_ITEMS)}. See `?shop`.")
+    price = SHOP_ITEMS[item]["price"]
+    u = eco_user(ctx.guild.id, ctx.author.id)
+    if u["coins"] < price:
+        return await ctx.send(f"❌ That costs **{price}** coins and you have **{u['coins']}**.")
+
+    success_text = None
+    if item == "color":
+        match = re.fullmatch(r"#?([0-9a-fA-F]{6})", args.strip())
+        color = discord.Color(int(match.group(1), 16)) if match else discord.Color.random()
+        role = await assign_temp_role(ctx.guild, ctx.author, f"🎨 {ctx.author.display_name}"[:100], 86400, color=color, reason="Shop purchase")
+        if role:
+            success_text = "🎨 You now have a custom colored role for 24 hours!"
+        else:
+            return await ctx.send("❌ I couldn't create the role (check my Manage Roles permission). You weren't charged.")
+    elif item == "nick":
+        new_nick = args.strip()
+        if not new_nick or len(new_nick) > 32:
+            return await ctx.send("❌ Give a nickname between 1 and 32 characters: `?buy nick <new name>`")
+        old_nick = ctx.author.nick
+        try:
+            await ctx.author.edit(nick=new_nick, reason="Shop purchase")
+        except discord.Forbidden:
+            return await ctx.send("❌ I can't change your nickname (your role is above mine, or you own the server). You weren't charged.")
+        bot.loop.create_task(_revert_nick_later(ctx.author, old_nick, 86400))
+        success_text = f"📛 Your nickname is now **{new_nick}** for 24 hours."
+    elif item == "curse":
+        target = ctx.message.mentions[0] if ctx.message.mentions else None
+        if target is None or target.bot or target.id == ctx.author.id:
+            return await ctx.send("❌ Mention a (different, real) member to curse: `?buy curse @user`")
+        role_name = random.choice(CURSE_ROLE_NAMES)
+        role = await assign_temp_role(ctx.guild, target, role_name, 3600, color=discord.Color.dark_purple(), reason=f"Shop curse by {ctx.author}")
+        if role:
+            success_text = f"😈 {target.mention} has been cursed with **{role_name}** for 1 hour!"
+        else:
+            return await ctx.send("❌ I couldn't create the role (check my Manage Roles permission). You weren't charged.")
+
+    u["coins"] -= price
+    save_economy()
+    await ctx.send(f"{success_text}\n💸 Paid **{price}** coins. Balance: **{u['coins']}**")
+
+# ---------------- GIVEAWAYS ----------------
+def parse_short_duration(text: str) -> Optional[int]:
+    match = re.fullmatch(r"\s*(\d+)\s*([smhd])\s*", text.lower())
+    if not match:
+        return None
+    return int(match.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[match.group(2)]
+
+def build_giveaway_embed(prize: str, winners: int, end: datetime, host_id: int, ended: bool = False, winner_ids=None, entries: int = 0) -> discord.Embed:
+    embed = discord.Embed(title=f"🎁 {prize}", color=discord.Color.dark_grey() if ended else discord.Color.gold())
+    ts = int(end.timestamp())
+    if ended:
+        if winner_ids:
+            embed.description = "🏆 **Winner(s):** " + ", ".join(f"<@{w}>" for w in winner_ids) + f"\nHosted by <@{host_id}>"
+        else:
+            embed.description = f"😢 No valid entries, so no winner.\nHosted by <@{host_id}>"
+        embed.set_footer(text=f"Ended • {entries} entries")
+    else:
+        embed.description = (
+            f"Click **🎉 Join / Leave** below to enter!\n\n"
+            f"⏰ Ends <t:{ts}:R> (<t:{ts}:f>)\n🏆 Winners: **{winners}**\n👤 Hosted by <@{host_id}>"
+        )
+    return embed
+
+class GiveawayView(ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @ui.button(label="Join / Leave", emoji="🎉", style=discord.ButtonStyle.success, custom_id="giveaway_join")
+    async def join(self, interaction: Interaction, button: ui.Button):
+        g = giveaways.get(str(interaction.message.id))
+        if not g or g.get("ended"):
+            return await interaction.response.send_message("❌ This giveaway has ended.", ephemeral=True)
+        uid = interaction.user.id
+        if uid in g["entries"]:
+            g["entries"].remove(uid)
+            text = "👋 You left the giveaway."
+        else:
+            g["entries"].append(uid)
+            text = f"🎉 You're in! ({len(g['entries'])} entries so far)"
+        save_giveaways()
+        await interaction.response.send_message(text, ephemeral=True)
+
+async def finish_giveaway(message_id: str):
+    g = giveaways.get(message_id)
+    if not g:
+        return None
+    guild = bot.get_guild(g["guild_id"])
+    channel = guild.get_channel(g["channel_id"]) if guild else None
+    if not guild or not channel:
+        g["ended"] = True
+        save_giveaways()
+        return None
+    pool = [uid for uid in g["entries"] if guild.get_member(uid)]
+    winners = random.sample(pool, min(g["winners"], len(pool))) if pool else []
+    g["ended"] = True
+    g["winner_ids"] = winners
+    save_giveaways()
+    end = datetime.fromisoformat(g["end_time"])
+    try:
+        msg = await channel.fetch_message(int(message_id))
+        view = GiveawayView()
+        for child in view.children:
+            child.disabled = True
+        await msg.edit(embed=build_giveaway_embed(g["prize"], g["winners"], end, g["host_id"], ended=True, winner_ids=winners, entries=len(g["entries"])), view=view)
+    except Exception as e:
+        print(f"⚠️ Couldn't edit giveaway message: {e}")
+    try:
+        if winners:
+            await channel.send(f"🎉 Congratulations " + ", ".join(f"<@{w}>" for w in winners) + f"! You won **{g['prize']}**!")
+        else:
+            await channel.send(f"😢 The giveaway for **{g['prize']}** ended with no valid entries.")
+    except Exception as e:
+        print(f"⚠️ Couldn't announce giveaway winners: {e}")
+    return winners
+
+@tasks.loop(seconds=15)
+async def giveaway_loop():
+    now = datetime.now(timezone.utc)
+    for mid, g in list(giveaways.items()):
+        if g.get("ended"):
+            continue
+        try:
+            end = datetime.fromisoformat(g["end_time"])
+        except Exception:
+            g["ended"] = True
+            save_giveaways()
+            continue
+        if now >= end:
+            await finish_giveaway(mid)
+
+@bot.command(name="giveaway", aliases=["gstart"], usage="<duration e.g. 10m/1h/2d> <winners> <prize>", help="[Mods only] Starts a giveaway with a join button and automatic winner draw.")
+@commands.has_permissions(manage_guild=True)
+@commands.guild_only()
+async def start_giveaway(ctx, duration: str, winners: int, *, prize: str):
+    seconds = parse_short_duration(duration)
+    if seconds is None or seconds < 10 or seconds > 30 * 86400:
+        return await ctx.send("❌ Duration must look like `30s`, `10m`, `2h` or `3d` (between 10 seconds and 30 days).")
+    if winners < 1 or winners > 10:
+        return await ctx.send("❌ Winners must be between 1 and 10.")
+    end = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+    prize = prize[:200]
+    msg = await ctx.send(embed=build_giveaway_embed(prize, winners, end, ctx.author.id), view=GiveawayView())
+    giveaways[str(msg.id)] = {
+        "guild_id": ctx.guild.id, "channel_id": ctx.channel.id, "prize": prize, "winners": winners,
+        "host_id": ctx.author.id, "end_time": end.isoformat(), "entries": [], "ended": False, "winner_ids": [],
+    }
+    save_giveaways()
+
+@bot.command(name="gend", usage="<message_id>", help="[Mods only] Ends a giveaway right now.")
+@commands.has_permissions(manage_guild=True)
+@commands.guild_only()
+async def end_giveaway_cmd(ctx, message_id: str):
+    g = giveaways.get(message_id)
+    if not g or g["guild_id"] != ctx.guild.id:
+        return await ctx.send("❌ No giveaway with that message ID in this server.")
+    if g.get("ended"):
+        return await ctx.send("❌ That giveaway already ended. Use `?greroll` to pick new winners.")
+    await finish_giveaway(message_id)
+
+@bot.command(name="greroll", usage="<message_id>", help="[Mods only] Picks new winners for an ended giveaway.")
+@commands.has_permissions(manage_guild=True)
+@commands.guild_only()
+async def reroll_giveaway_cmd(ctx, message_id: str):
+    g = giveaways.get(message_id)
+    if not g or g["guild_id"] != ctx.guild.id:
+        return await ctx.send("❌ No giveaway with that message ID in this server.")
+    if not g.get("ended"):
+        return await ctx.send("❌ That giveaway hasn't ended yet. Use `?gend` first.")
+    await finish_giveaway(message_id)
+
+# ---------------- STARBOARD ----------------
+STAR_EMOJI = "⭐"
+
+@bot.command(name="setstarboard", usage="#channel [threshold]", help="[Mods only] Sets the starboard channel. Messages with enough ⭐ reactions get reposted there.")
+@commands.has_permissions(manage_guild=True)
+@commands.guild_only()
+async def set_starboard(ctx, channel: discord.TextChannel, threshold: int = 3):
+    if threshold < 1 or threshold > 25:
+        return await ctx.send("❌ Threshold must be between 1 and 25.")
+    cfg = server_config.setdefault(str(ctx.guild.id), {})
+    cfg["starboard_channel_id"] = str(channel.id)
+    cfg["starboard_threshold"] = threshold
+    save_data(server_config, SERVER_CONFIG_FILE)
+    await ctx.send(f"✅ Messages with **{threshold}** or more ⭐ (not counting the author's own) will be posted in {channel.mention}.")
+
+@bot.command(name="disablestarboard", help="[Mods only] Turns the starboard off.")
+@commands.has_permissions(manage_guild=True)
+@commands.guild_only()
+async def disable_starboard(ctx):
+    cfg = server_config.get(str(ctx.guild.id), {})
+    if not cfg.pop("starboard_channel_id", None):
+        return await ctx.send("❌ The starboard isn't set up.")
+    save_data(server_config, SERVER_CONFIG_FILE)
+    await ctx.send("✅ Starboard turned off.")
+
+async def refresh_starboard(payload):
+    if payload.guild_id is None or str(payload.emoji) != STAR_EMOJI:
+        return
+    guild = bot.get_guild(payload.guild_id)
+    if not guild:
+        return
+    cfg = server_config.get(str(guild.id), {})
+    sb_id = cfg.get("starboard_channel_id")
+    if not sb_id or payload.channel_id == int(sb_id):
+        return
+    sb_channel = guild.get_channel(int(sb_id))
+    if not sb_channel:
+        return
+    threshold = int(cfg.get("starboard_threshold", 3))
+    try:
+        channel = guild.get_channel(payload.channel_id) or await bot.fetch_channel(payload.channel_id)
+        message = await channel.fetch_message(payload.message_id)
+    except Exception:
+        return
+    try:
+        if channel.is_nsfw() and not sb_channel.is_nsfw():
+            return
+    except Exception:
+        pass
+
+    count = 0
+    reaction = discord.utils.get(message.reactions, emoji=STAR_EMOJI)
+    if reaction:
+        async for user in reaction.users():
+            if not user.bot and user.id != message.author.id:
+                count += 1
+
+    posts = starboard_posts.setdefault(str(guild.id), {})
+    existing_id = posts.get(str(message.id))
+    if count < threshold and not existing_id:
+        return
+
+    header = f"⭐ **{count}** | {channel.mention}"
+    embed = discord.Embed(description=message.content or None, color=discord.Color.gold(), timestamp=message.created_at)
+    embed.set_author(name=message.author.display_name, icon_url=message.author.display_avatar.url)
+    embed.add_field(name="Source", value=f"[Jump to message]({message.jump_url})", inline=False)
+    for attachment in message.attachments:
+        if attachment.content_type and attachment.content_type.startswith("image/"):
+            embed.set_image(url=attachment.url)
+            break
+
+    if existing_id:
+        try:
+            sb_msg = await sb_channel.fetch_message(int(existing_id))
+            await sb_msg.edit(content=header, embed=embed)
+            return
+        except discord.NotFound:
+            posts.pop(str(message.id), None)
+            if count < threshold:
+                save_data(starboard_posts, STARBOARD_POSTS_FILE)
+                return
+        except Exception as e:
+            print(f"⚠️ Couldn't update starboard post: {e}")
+            return
+    try:
+        sent = await sb_channel.send(content=header, embed=embed)
+        posts[str(message.id)] = sent.id
+        save_data(starboard_posts, STARBOARD_POSTS_FILE)
+    except Exception as e:
+        print(f"⚠️ Couldn't post to starboard: {e}")
+
+@bot.listen("on_raw_reaction_add")
+async def starboard_add_listener(payload):
+    await refresh_starboard(payload)
+
+@bot.listen("on_raw_reaction_remove")
+async def starboard_remove_listener(payload):
+    await refresh_starboard(payload)
+
+# ---------------- TRIVIA ----------------
+TRIVIA_TOPICS = ["general knowledge", "science", "history", "geography", "movies", "music", "technology", "sports", "anime", "food"]
+TRIVIA_REWARD = 50
+active_trivia_channels = set()
+
+class TriviaView(ui.View):
+    def __init__(self, guild_id: int, topic: str, question: str, options: list, answer_index: int):
+        super().__init__(timeout=30)
+        self.guild_id = guild_id
+        self.topic = topic
+        self.question = question
+        self.options = options
+        self.answer_index = answer_index
+        self.answers = {}
+        self.message = None
+        for i, option in enumerate(options):
+            button = ui.Button(label=truncate_text("ABCD"[i] + ". " + option, 80), style=discord.ButtonStyle.primary)
+
+            async def callback(interaction: Interaction, idx=i):
+                if interaction.user.id in self.answers:
+                    return await interaction.response.send_message("You already answered!", ephemeral=True)
+                self.answers[interaction.user.id] = idx
+                await interaction.response.send_message(f"✅ Locked in **{'ABCD'[idx]}**.", ephemeral=True)
+
+            button.callback = callback
+            self.add_item(button)
+
+    async def on_timeout(self):
+        for child in self.children:
+            child.disabled = True
+        winners = [uid for uid, idx in self.answers.items() if idx == self.answer_index]
+        scores = trivia_scores.setdefault(str(self.guild_id), {})
+        for uid in winners:
+            add_coins(self.guild_id, uid, TRIVIA_REWARD)
+            scores[str(uid)] = scores.get(str(uid), 0) + 1
+        if winners:
+            save_economy()
+            save_data(trivia_scores, TRIVIA_SCORES_FILE)
+        correct = "ABCD"[self.answer_index] + ". " + self.options[self.answer_index]
+        result = f"✅ Correct answer: **{correct}**\n"
+        result += ("🏆 Got it right: " + ", ".join(f"<@{u}>" for u in winners) + f" (+{TRIVIA_REWARD} 🪙)") if winners else "😅 Nobody got it right."
+        embed = discord.Embed(title=f"🧠 Trivia: {self.topic}", description=f"**{self.question}**\n\n{result}", color=discord.Color.green() if winners else discord.Color.red())
+        if self.message:
+            try:
+                await self.message.edit(embed=embed, view=self)
+                active_trivia_channels.discard(self.message.channel.id)
+            except Exception:
+                active_trivia_channels.discard(getattr(self.message.channel, "id", None))
+
+@bot.command(name="trivia", usage="[topic]", help="AI trivia question -- click an answer within 30 seconds. Correct answers earn coins.")
+@commands.guild_only()
+async def trivia_cmd(ctx, *, topic: str = None):
+    if ctx.channel.id in active_trivia_channels:
+        return await ctx.send("❌ A trivia question is already running in this channel.")
+    topic = (topic or random.choice(TRIVIA_TOPICS))[:50]
+    prompt = (
+        "Generate one multiple-choice trivia question about " + topic + ". Reply with STRICT JSON only, no markdown: "
+        '{"question": "...", "options": ["...", "...", "...", "..."], "answer_index": 0} '
+        "where options has exactly 4 short options, answer_index is the 0-based index of the single correct option "
+        "(vary which index is correct), and the answer is factually correct and unambiguous."
+    )
+    active_trivia_channels.add(ctx.channel.id)
+    try:
+        async with ctx.typing():
+            raw = await asyncio.to_thread(get_groq_text, prompt)
+            data = json.loads(strip_json_fence(raw))
+        question = str(data["question"])
+        options = [str(o) for o in data["options"]]
+        answer_index = int(data["answer_index"])
+        if len(options) != 4 or not 0 <= answer_index < 4:
+            raise ValueError("bad trivia shape")
+    except Exception as e:
+        active_trivia_channels.discard(ctx.channel.id)
+        print(f"🚨 Trivia generation failed: {e}")
+        return await ctx.send("❌ Couldn't come up with a good question, try again.")
+
+    embed = discord.Embed(title=f"🧠 Trivia: {topic}", description=f"**{truncate_text(question, 500)}**\n\nPick an answer below. You have 30 seconds! (+{TRIVIA_REWARD} 🪙 if correct)", color=discord.Color.blurple())
+    view = TriviaView(ctx.guild.id, topic, truncate_text(question, 500), options, answer_index)
+    view.message = await ctx.send(embed=embed, view=view)
+
+@bot.command(name="triviatop", help="Top 10 trivia players in this server.")
+@commands.guild_only()
+async def trivia_top(ctx):
+    ranking = sorted(trivia_scores.get(str(ctx.guild.id), {}).items(), key=lambda kv: kv[1], reverse=True)
+    trophies = {0: "🥇", 1: "🥈", 2: "🥉"}
+    lines = []
+    for uid, points in ranking:
+        member = ctx.guild.get_member(int(uid))
+        if not member:
+            continue
+        lines.append(f"{trophies.get(len(lines), '#' + str(len(lines) + 1))} **{member.display_name}**: {points} correct")
+        if len(lines) >= 10:
+            break
+    if not lines:
+        return await ctx.send("📭 Nobody has scored yet. Try `?trivia`!")
+    await ctx.send(embed=discord.Embed(title="🧠 Trivia Leaderboard", description="\n".join(lines), color=discord.Color.blurple()))
+
+@bot.listen("on_ready")
+async def _pack2_on_ready():
+    bot.add_view(GiveawayView())
+    if not pack2_flush_loop.is_running():
+        pack2_flush_loop.start()
+    if not giveaway_loop.is_running():
+        giveaway_loop.start()
+
+# --------------------------------------------------------
+# 🛡️ PACK 3: AUTOMOD, ANTI-RAID, NOTES, TICKETS, APPEALS  (PACK3_INSTALLED)
+# --------------------------------------------------------
+MOD_NOTES_FILE = data_path("mod_notes.json")
+TICKETS_FILE = data_path("tickets.json")
+APPEALS_FILE = data_path("appeals.json")
+
+mod_notes = load_data(MOD_NOTES_FILE, default={}) or {}      # { guild_id: { user_id: [ {note, by, by_name, date} ] } }
+tickets_data = load_data(TICKETS_FILE, default={}) or {}     # { channel_id: {guild_id, user_id, created} }
+appeals_data = load_data(APPEALS_FILE, default={}) or {}     # { mod_log_message_id: {guild_id, user_id, text, status} }
+
+# ---------------- AUTOMOD ----------------
+INVITE_RE = re.compile(r"(?:discord\.gg|discord(?:app)?\.com/invite)/[A-Za-z0-9-]+", re.IGNORECASE)
+
+def get_automod_cfg(guild_id) -> dict:
+    cfg = server_config.setdefault(str(guild_id), {})
+    return cfg.setdefault("automod", {"enabled": False, "invites": True, "caps": True, "mentions": 6})
+
+def automod_status_embed(guild_id) -> discord.Embed:
+    cfg = get_automod_cfg(guild_id)
+    embed = discord.Embed(title="🛡️ AutoMod", color=discord.Color.green() if cfg["enabled"] else discord.Color.dark_grey())
+    embed.add_field(name="Status", value="ON" if cfg["enabled"] else "OFF", inline=True)
+    embed.add_field(name="Invite links", value="blocked" if cfg["invites"] else "allowed", inline=True)
+    embed.add_field(name="Excessive caps", value="blocked" if cfg["caps"] else "allowed", inline=True)
+    embed.add_field(name="Mass mentions", value=f"{cfg['mentions']}+ mentions" if cfg["mentions"] else "allowed", inline=True)
+    embed.set_footer(text="Members with Manage Messages or Administrator are exempt. Every 3rd warning = 1 hour timeout.")
+    return embed
+
+@bot.command(name="automod", usage="on|off|status | invites on|off | caps on|off | mentions <number|off>", help="[Mods only] Configures AutoMod (invite links, mass mentions, excessive caps).")
+@commands.has_permissions(manage_guild=True)
+@commands.guild_only()
+async def automod_cmd(ctx, setting: str = "status", value: str = None):
+    setting = setting.lower()
+    cfg = get_automod_cfg(ctx.guild.id)
+    if setting in ("on", "off"):
+        cfg["enabled"] = setting == "on"
+    elif setting in ("invites", "caps"):
+        if value not in ("on", "off"):
+            return await ctx.send(f"❌ Usage: `?automod {setting} on|off`")
+        cfg[setting] = value == "on"
+    elif setting == "mentions":
+        if value == "off":
+            cfg["mentions"] = 0
+        elif value and value.isdigit() and 2 <= int(value) <= 50:
+            cfg["mentions"] = int(value)
+        else:
+            return await ctx.send("❌ Usage: `?automod mentions <2-50>` or `?automod mentions off`")
+    elif setting != "status":
+        return await ctx.send("❌ Usage: `?automod on|off|status`, `?automod invites on|off`, `?automod caps on|off`, `?automod mentions <n|off>`")
+    save_data(server_config, SERVER_CONFIG_FILE)
+    await ctx.send(embed=automod_status_embed(ctx.guild.id))
+
+@bot.listen("on_message")
+async def automod_listener(message: discord.Message):
+    if message.guild is None or message.author.bot:
+        return
+    if str(message.guild.id) in disabled_servers:
+        return
+    cfg = server_config.get(str(message.guild.id), {}).get("automod")
+    if not cfg or not cfg.get("enabled"):
+        return
+    perms = getattr(message.author, "guild_permissions", None)
+    if perms and (perms.administrator or perms.manage_messages):
+        return
+
+    content = message.content or ""
+    reason = None
+    if cfg.get("invites", True) and INVITE_RE.search(content):
+        reason = "Posting invite links"
+    elif cfg.get("mentions", 0) and (len({m.id for m in message.mentions}) + len(message.role_mentions)) >= cfg["mentions"]:
+        reason = "Mass mentions"
+    elif cfg.get("caps", True):
+        letters = [c for c in content if c.isalpha()]
+        if len(letters) >= 12 and sum(1 for c in letters if c.isupper()) / len(letters) > 0.7:
+            reason = "Excessive caps"
+    if not reason:
+        return
+
+    try:
+        await message.delete()
+    except Exception as e:
+        print(f"⚠️ AutoMod couldn't delete a message: {e}")
+
+    add_warning(message.guild.id, str(message.author.id), f"AutoMod: {reason}", bot.user.id, f"{bot.user.name} (AutoMod)")
+    total = len(warnings_data.get(str(message.guild.id), {}).get(str(message.author.id), []))
+    note = ""
+    if total % 3 == 0:
+        try:
+            await message.author.timeout(timedelta(hours=1), reason=f"AutoMod: {total} warnings")
+            note = " You've been timed out for 1 hour."
+        except Exception:
+            pass
+    try:
+        await message.channel.send(f"🛡️ {message.author.mention}, AutoMod: **{reason}**. (Warning {total}){note}", delete_after=8)
+    except Exception:
+        pass
+    await send_mod_log(message.guild, "AutoMod Action", f"**User:** {message.author.mention} ({message.author.id})\n**Reason:** {reason}\n**Channel:** {message.channel.mention}\n**Total warnings:** {total}", bot.user)
+
+# ---------------- ANTI-RAID ----------------
+raid_join_times = defaultdict(list)  # guild_id -> [join datetimes]
+
+def get_antiraid_cfg(guild_id) -> dict:
+    cfg = server_config.setdefault(str(guild_id), {})
+    return cfg.setdefault("antiraid", {"enabled": False, "joins": 8, "seconds": 20})
+
+@bot.command(name="antiraid", usage="on|off|status [joins] [seconds]", help="[Mods only] If many accounts join in a short time, the bot raises the verification level and alerts the mods.")
+@commands.has_permissions(manage_guild=True)
+@commands.guild_only()
+async def antiraid_cmd(ctx, action: str = "status", joins: int = None, seconds: int = None):
+    action = action.lower()
+    cfg = get_antiraid_cfg(ctx.guild.id)
+    if action in ("on", "off"):
+        cfg["enabled"] = action == "on"
+        if joins is not None:
+            cfg["joins"] = max(3, min(joins, 50))
+        if seconds is not None:
+            cfg["seconds"] = max(5, min(seconds, 300))
+        save_data(server_config, SERVER_CONFIG_FILE)
+    elif action != "status":
+        return await ctx.send("❌ Usage: `?antiraid on|off|status [joins] [seconds]`")
+    active = server_config.get(str(ctx.guild.id), {}).get("raid_prev_level") is not None
+    await ctx.send(
+        f"🚨 Anti-raid is **{'ON' if cfg['enabled'] else 'OFF'}** -- triggers at **{cfg['joins']}** joins within **{cfg['seconds']}** seconds."
+        f"{' Raid mode is ACTIVE right now (use `?raidend`).' if active else ''}"
+    )
+
+async def end_raid_mode(guild: discord.Guild) -> bool:
+    cfg = server_config.get(str(guild.id), {})
+    prev = cfg.pop("raid_prev_level", None)
+    if prev is None:
+        return False
+    save_data(server_config, SERVER_CONFIG_FILE)
+    try:
+        await guild.edit(verification_level=discord.VerificationLevel(prev), reason="Raid mode ended")
+    except Exception as e:
+        print(f"⚠️ Couldn't restore verification level: {e}")
+    return True
+
+async def _raid_auto_end(guild_id: int, delay: int):
+    await asyncio.sleep(delay)
+    guild = bot.get_guild(guild_id)
+    if guild and await end_raid_mode(guild):
+        channel = get_mod_log_channel(guild)
+        if channel:
+            try:
+                await channel.send("✅ Raid mode ended automatically and the verification level was restored.")
+            except Exception:
+                pass
+
+async def trigger_raid_mode(guild: discord.Guild, count: int, seconds: int, recent_members: list):
+    cfg = server_config.setdefault(str(guild.id), {})
+    if cfg.get("raid_prev_level") is not None:
+        return
+    previous = guild.verification_level
+    cfg["raid_prev_level"] = previous.value
+    save_data(server_config, SERVER_CONFIG_FILE)
+    try:
+        if previous.value < discord.VerificationLevel.high.value:
+            await guild.edit(verification_level=discord.VerificationLevel.high, reason="Anti-raid triggered")
+    except Exception as e:
+        print(f"⚠️ Anti-raid couldn't raise verification level: {e}")
+    channel = get_mod_log_channel(guild)
+    if channel:
+        names = ", ".join(m.mention for m in recent_members[:15])
+        embed = discord.Embed(
+            title="🚨 Possible Raid Detected",
+            description=f"**{count}** accounts joined within **{seconds}** seconds. Verification level raised to High for 15 minutes (or until `?raidend`).\n\n**Recent joiners:** {names}",
+            color=discord.Color.red(), timestamp=datetime.now(timezone.utc),
+        )
+        try:
+            await channel.send(embed=embed)
+        except Exception:
+            pass
+    bot.loop.create_task(_raid_auto_end(guild.id, 900))
+
+@bot.listen("on_member_join")
+async def antiraid_listener(member: discord.Member):
+    if member.bot or str(member.guild.id) in disabled_servers:
+        return
+    cfg = server_config.get(str(member.guild.id), {}).get("antiraid")
+    if not cfg or not cfg.get("enabled"):
+        return
+    now = datetime.now(timezone.utc)
+    times = raid_join_times[member.guild.id]
+    times.append((now, member))
+    cutoff = now - timedelta(seconds=cfg["seconds"])
+    times[:] = [(t, m) for t, m in times if t >= cutoff]
+    if len(times) >= cfg["joins"]:
+        await trigger_raid_mode(member.guild, len(times), cfg["seconds"], [m for _, m in times])
+
+@bot.command(name="raidend", help="[Mods only] Ends raid mode and restores the original verification level.")
+@commands.has_permissions(manage_guild=True)
+@commands.guild_only()
+async def raidend_cmd(ctx):
+    if await end_raid_mode(ctx.guild):
+        await ctx.send("✅ Raid mode ended and the verification level was restored.")
+    else:
+        await ctx.send("❌ Raid mode isn't active.")
+
+# ---------------- MOD NOTES ----------------
+@bot.command(name="note", usage="@user <text>", help="[Mods only] Adds a private mod note about a member.")
+@commands.has_permissions(manage_messages=True)
+@commands.guild_only()
+async def note_cmd(ctx, member: discord.Member, *, text: str):
+    entries = mod_notes.setdefault(str(ctx.guild.id), {}).setdefault(str(member.id), [])
+    entries.append({"note": text[:500], "by": ctx.author.id, "by_name": ctx.author.name, "date": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")})
+    save_data(mod_notes, MOD_NOTES_FILE)
+    try:
+        await ctx.message.delete()
+    except Exception:
+        pass
+    await ctx.send(f"📝 Note #{len(entries)} added for {member.display_name}.", delete_after=8)
+
+@bot.command(name="notes", usage="@user", help="[Mods only] Shows the mod notes on a member.")
+@commands.has_permissions(manage_messages=True)
+@commands.guild_only()
+async def notes_cmd(ctx, member: discord.Member):
+    entries = mod_notes.get(str(ctx.guild.id), {}).get(str(member.id), [])
+    if not entries:
+        return await ctx.send(f"📭 No notes on {member.display_name}.", delete_after=10)
+    embed = discord.Embed(title=f"📝 Notes: {member.display_name}", color=discord.Color.blue())
+    for i, n in enumerate(entries[-15:], max(1, len(entries) - 14)):
+        embed.add_field(name=f"#{i} • {n['by_name']} • {n['date']}", value=truncate_text(n["note"], 500), inline=False)
+    await ctx.send(embed=embed)
+
+@bot.command(name="delnote", usage="@user <number>", help="[Mods only] Deletes a mod note by its number.")
+@commands.has_permissions(manage_messages=True)
+@commands.guild_only()
+async def delnote_cmd(ctx, member: discord.Member, number: int):
+    entries = mod_notes.get(str(ctx.guild.id), {}).get(str(member.id), [])
+    if not 1 <= number <= len(entries):
+        return await ctx.send("❌ Invalid note number. Use `?notes @user` to see them.")
+    entries.pop(number - 1)
+    save_data(mod_notes, MOD_NOTES_FILE)
+    await ctx.send(f"🗑️ Deleted note #{number} for {member.display_name}.")
+
+# ---------------- TICKETS ----------------
+async def build_ticket_transcript(channel: discord.TextChannel) -> io.BytesIO:
+    lines = []
+    async for m in channel.history(limit=500, oldest_first=True):
+        content = m.content or ""
+        if m.attachments:
+            content += " " + " ".join(a.url for a in m.attachments)
+        lines.append(f"[{m.created_at.strftime('%Y-%m-%d %H:%M')}] {m.author}: {content}")
+    return io.BytesIO("\n".join(lines).encode("utf-8"))
+
+class TicketCloseView(ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @ui.button(label="Close Ticket", emoji="🔒", style=discord.ButtonStyle.danger, custom_id="ticket_close")
+    async def close(self, interaction: Interaction, button: ui.Button):
+        channel = interaction.channel
+        record = tickets_data.get(str(channel.id))
+        if not record:
+            return await interaction.response.send_message("❌ This isn't an active ticket.", ephemeral=True)
+        is_owner = interaction.user.id == record["user_id"]
+        can_manage = interaction.user.guild_permissions.manage_messages
+        if not (is_owner or can_manage):
+            return await interaction.response.send_message("❌ Only the ticket owner or a moderator can close this.", ephemeral=True)
+        await interaction.response.send_message("🔒 Closing this ticket in 5 seconds...")
+        log_channel = get_mod_log_channel(interaction.guild)
+        if log_channel:
+            try:
+                transcript = await build_ticket_transcript(channel)
+                embed = discord.Embed(title="🎫 Ticket Closed", description=f"**Channel:** {channel.name}\n**Opened by:** <@{record['user_id']}>\n**Closed by:** {interaction.user.mention}", color=discord.Color.dark_grey())
+                await log_channel.send(embed=embed, file=discord.File(transcript, filename=f"{channel.name}.txt"))
+            except Exception as e:
+                print(f"⚠️ Couldn't save ticket transcript: {e}")
+        tickets_data.pop(str(channel.id), None)
+        save_data(tickets_data, TICKETS_FILE)
+        await asyncio.sleep(5)
+        try:
+            await channel.delete(reason=f"Ticket closed by {interaction.user}")
+        except Exception as e:
+            print(f"⚠️ Couldn't delete ticket channel: {e}")
+
+class TicketPanelView(ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @ui.button(label="Open Ticket", emoji="🎫", style=discord.ButtonStyle.primary, custom_id="ticket_open")
+    async def open_ticket(self, interaction: Interaction, button: ui.Button):
+        guild, user = interaction.guild, interaction.user
+        if guild is None:
+            return
+        for cid, rec in tickets_data.items():
+            if rec["guild_id"] == guild.id and rec["user_id"] == user.id and guild.get_channel(int(cid)):
+                return await interaction.response.send_message(f"❌ You already have an open ticket: <#{cid}>", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+
+        cfg = server_config.get(str(guild.id), {})
+        support_role = guild.get_role(int(cfg["ticket_support_role_id"])) if cfg.get("ticket_support_role_id") else None
+        category = discord.utils.get(guild.categories, name="🎫 Tickets")
+        if category is None:
+            try:
+                category = await guild.create_category("🎫 Tickets", overwrites={guild.default_role: discord.PermissionOverwrite(view_channel=False)}, reason="Ticket system")
+            except Exception:
+                category = None
+
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, read_message_history=True, embed_links=True, attach_files=True),
+            user: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True, attach_files=True),
+        }
+        if support_role:
+            overwrites[support_role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+        safe_name = re.sub(r"[^a-z0-9]+", "-", user.name.lower()).strip("-") or str(user.id)
+        try:
+            channel = await guild.create_text_channel(
+                f"ticket-{safe_name}"[:90], category=category, overwrites=overwrites,
+                topic=f"Ticket for {user} ({user.id})", reason=f"Ticket opened by {user}",
+            )
+        except discord.Forbidden:
+            return await interaction.followup.send("❌ I don't have permission to create channels. Ask an admin to give me Manage Channels.", ephemeral=True)
+        except Exception as e:
+            return await interaction.followup.send(f"❌ Couldn't create the ticket: {e}", ephemeral=True)
+
+        tickets_data[str(channel.id)] = {"guild_id": guild.id, "user_id": user.id, "created": datetime.now(timezone.utc).isoformat()}
+        save_data(tickets_data, TICKETS_FILE)
+        embed = discord.Embed(
+            title="🎫 Support Ticket",
+            description="Describe what you need help with and a moderator will be with you soon.\nClick the button below to close this ticket when you're done.",
+            color=discord.Color.blurple(),
+        )
+        ping = user.mention + (f" {support_role.mention}" if support_role else "")
+        await channel.send(ping, embed=embed, view=TicketCloseView(), allowed_mentions=discord.AllowedMentions(users=True, roles=True))
+        await interaction.followup.send(f"✅ Your ticket is open: {channel.mention}", ephemeral=True)
+
+@bot.command(name="ticketsetup", usage="#channel [@support_role]", help="[Admins only] Posts a ticket panel with an Open Ticket button in a channel.")
+@commands.has_permissions(administrator=True)
+@commands.guild_only()
+async def ticket_setup(ctx, channel: discord.TextChannel, support_role: discord.Role = None):
+    cfg = server_config.setdefault(str(ctx.guild.id), {})
+    if support_role:
+        cfg["ticket_support_role_id"] = str(support_role.id)
+        save_data(server_config, SERVER_CONFIG_FILE)
+    embed = discord.Embed(
+        title="🎫 Need Help?",
+        description="Click the button below to open a private ticket with the moderators.",
+        color=discord.Color.blurple(),
+    )
+    try:
+        await channel.send(embed=embed, view=TicketPanelView())
+    except discord.Forbidden:
+        return await ctx.send(f"❌ I can't send messages in {channel.mention}.")
+    role_note = f" Support role: {support_role.mention}." if support_role else " No support role set, only admins will see tickets (re-run with `@role` to add one)."
+    await ctx.send(f"✅ Ticket panel posted in {channel.mention}.{role_note}", allowed_mentions=discord.AllowedMentions.none())
+
+@bot.listen("on_guild_channel_delete")
+async def ticket_channel_cleanup(channel):
+    if str(channel.id) in tickets_data:
+        tickets_data.pop(str(channel.id), None)
+        save_data(tickets_data, TICKETS_FILE)
+
+# ---------------- APPEALS ----------------
+class AppealView(ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def _decide(self, interaction: Interaction, approve: bool):
+        rec = appeals_data.get(str(interaction.message.id))
+        if not rec or rec.get("status") != "pending":
+            return await interaction.response.send_message("❌ This appeal was already handled.", ephemeral=True)
+        if not interaction.user.guild_permissions.moderate_members:
+            return await interaction.response.send_message("❌ You need the Moderate Members permission.", ephemeral=True)
+        guild = interaction.guild
+        member = guild.get_member(rec["user_id"])
+        actions = []
+        if approve and member:
+            jail_role = discord.utils.get(guild.roles, name=JAIL_ROLE_NAME)
+            try:
+                if jail_role and jail_role in member.roles:
+                    await member.remove_roles(jail_role, reason=f"Appeal approved by {interaction.user}")
+                    actions.append("released from jail")
+                if member.is_timed_out():
+                    await member.timeout(None, reason=f"Appeal approved by {interaction.user}")
+                    actions.append("timeout removed")
+            except discord.Forbidden:
+                actions.append("⚠️ couldn't fully apply (missing permissions)")
+        rec["status"] = "approved" if approve else "denied"
+        save_data(appeals_data, APPEALS_FILE)
+
+        embed = interaction.message.embeds[0] if interaction.message.embeds else discord.Embed(title="Appeal")
+        embed.color = discord.Color.green() if approve else discord.Color.red()
+        embed.add_field(name="Decision", value=f"{'✅ Approved' if approve else '❌ Denied'} by {interaction.user.mention}" + (f" ({', '.join(actions)})" if actions else ""), inline=False)
+        view = AppealView()
+        for child in view.children:
+            child.disabled = True
+        await interaction.response.edit_message(embed=embed, view=view)
+
+        user = member or bot.get_user(rec["user_id"])
+        if user:
+            try:
+                await user.send(f"{'✅ Your appeal in **' + guild.name + '** was approved.' if approve else '❌ Your appeal in **' + guild.name + '** was denied.'}")
+            except Exception:
+                pass
+
+    @ui.button(label="Approve", emoji="✅", style=discord.ButtonStyle.success, custom_id="appeal_approve")
+    async def approve_btn(self, interaction: Interaction, button: ui.Button):
+        await self._decide(interaction, True)
+
+    @ui.button(label="Deny", emoji="❌", style=discord.ButtonStyle.danger, custom_id="appeal_deny")
+    async def deny_btn(self, interaction: Interaction, button: ui.Button):
+        await self._decide(interaction, False)
+
+def _is_restricted(guild: discord.Guild, user_id: int) -> bool:
+    member = guild.get_member(user_id)
+    if not member:
+        return False
+    jail_role = discord.utils.get(guild.roles, name=JAIL_ROLE_NAME)
+    return bool((jail_role and jail_role in member.roles) or member.is_timed_out())
+
+@bot.command(name="appeal", usage="[server_id] <your message>", help="If you're jailed or timed out, send an appeal to the mods. Works in the jail channel or in a DM with the bot.")
+async def appeal_cmd(ctx, *, text: str):
+    author = ctx.author
+    if ctx.guild is not None:
+        try:
+            await ctx.message.delete()
+        except Exception:
+            pass
+        candidates = [ctx.guild]
+    else:
+        candidates = [g for g in bot.guilds if g.get_member(author.id)]
+    candidates = [g for g in candidates if _is_restricted(g, author.id)]
+
+    async def reply(msg: str):
+        try:
+            await author.send(msg)
+        except Exception:
+            if ctx.guild is not None:
+                await ctx.send(msg, delete_after=15)
+
+    if not candidates:
+        return await reply("❌ You're not currently jailed or timed out in any server I can see, so there's nothing to appeal.")
+
+    parts = text.split(maxsplit=1)
+    guild = None
+    if len(candidates) == 1:
+        guild = candidates[0]
+        if parts and parts[0] == str(guild.id):
+            text = parts[1] if len(parts) > 1 else ""
+    else:
+        if parts and parts[0].isdigit():
+            guild = discord.utils.get(candidates, id=int(parts[0]))
+            text = parts[1] if len(parts) > 1 else ""
+        if guild is None:
+            names = "\n".join(f"- **{g.name}** (ID `{g.id}`)" for g in candidates)
+            return await reply(f"❌ You're restricted in more than one server. Start your message with the server ID: `?appeal <server_id> <message>`\n{names}")
+
+    if not text.strip():
+        return await reply("❌ Write your appeal after the command: `?appeal I'm sorry, it won't happen again.`")
+    for rec in appeals_data.values():
+        if rec["guild_id"] == guild.id and rec["user_id"] == author.id and rec["status"] == "pending":
+            return await reply("❌ You already have a pending appeal in that server. Please wait for the mods.")
+    log_channel = get_mod_log_channel(guild)
+    if not log_channel:
+        return await reply("❌ That server has no mod-log channel set up, so I can't forward your appeal. Contact a moderator directly.")
+
+    embed = discord.Embed(title="📨 New Appeal", description=truncate_text(text.strip(), 1500), color=discord.Color.orange(), timestamp=datetime.now(timezone.utc))
+    embed.add_field(name="User", value=f"{author.mention} ({author.id})", inline=False)
+    embed.set_thumbnail(url=author.display_avatar.url)
+    try:
+        sent = await log_channel.send(embed=embed, view=AppealView())
+    except Exception as e:
+        print(f"⚠️ Couldn't post appeal: {e}")
+        return await reply("❌ Couldn't deliver your appeal. Please contact a moderator directly.")
+    appeals_data[str(sent.id)] = {"guild_id": guild.id, "user_id": author.id, "text": text.strip()[:1500], "status": "pending"}
+    save_data(appeals_data, APPEALS_FILE)
+    await reply(f"✅ Your appeal was sent to the **{guild.name}** moderators. You'll get a DM with their decision.")
+
+@bot.listen("on_ready")
+async def _pack3_on_ready():
+    bot.add_view(TicketPanelView())
+    bot.add_view(TicketCloseView())
+    bot.add_view(AppealView())
+
 class HelpView(ui.View):
     def __init__(self, bot, author):
         super().__init__(timeout=300)
@@ -8619,11 +9986,14 @@ class HelpView(ui.View):
             self.get_story_page,
             self.get_new_features_page,
             self.get_games_page,
+            self.get_pack2_page,
+            self.get_pack1_page,
         ]
         mod_pages = [
             self.get_moderation_page,
             self.get_warnings_page,
             self.get_server_config_page,
+            self.get_pack3_page,
         ]
         admin_pages = [self.get_bot_identity_page]
         owner_pages = [self.get_owner_page]
@@ -8831,6 +10201,43 @@ class HelpView(ui.View):
         embed.add_field(name="`?whowouldyou` (`?wwy`)", value="Picks two random real members of this server -- react 🅰️ or 🅱️ to vote for who you'd choose. Whoever gets fewer votes gets a cursed role for 24 hours. Keep going with Next Round.", inline=False)
         embed.add_field(name="`?whodunit` / `?guesswhodunit @user` / `?revealwhodunit`", value="AI writes a murder-mystery starring 4-5 random members -- read the clues, vote on who you think did it, then reveal the answer.", inline=False)
         embed.add_field(name="`?wordchain` (`?wc`) `start|stop|status`", value="Word chain game: each message must start with the last word of the previous one. Best run in its own channel.", inline=False)
+        return embed
+
+    def get_pack1_page(self, embed):
+        embed.title = "🧩 Extra Fun & Info"
+        embed.description = "More everyday commands."
+        embed.add_field(name="`?ask <question>`", value="One-shot AI answer (no memory, separate from `?talk`), with a Hinglish toggle.", inline=False)
+        embed.add_field(name="`?hug` / `?slap` / `?pat` `@user`", value="Action GIFs with a running counter.", inline=False)
+        embed.add_field(name="`?8ball <question>`", value="Ask the magic 8-ball.", inline=False)
+        embed.add_field(name="`?choose a | b | c`", value="Picks one option for you.", inline=False)
+        embed.add_field(name="`?birthdays` (`?bdays`)", value="Next upcoming birthdays in this server.", inline=False)
+        embed.add_field(name="`?serverinfo` (`?si`)", value="Server stats: members, channels, boosts, etc.", inline=False)
+        embed.add_field(name="`?roleinfo @role` (`?ri`)", value="Role members, color, position, and key permissions.", inline=False)
+        embed.add_field(name="`?compliment [@user]`", value="AI writes a personalized, genuine compliment.", inline=False)
+        return embed
+
+    def get_pack2_page(self, embed):
+        embed.title = "🪙 Economy, Levels & Community"
+        embed.description = "Earn coins and XP by chatting and hanging out in voice."
+        embed.add_field(name="`?daily` / `?balance [user]` / `?pay @user <amount>` / `?richest`", value="Coins: claim daily (streak bonus), check balances, send coins, top 10 richest.", inline=False)
+        embed.add_field(name="`?shop` / `?buy <item>`", value="Spend coins: `color` (custom role, 24h), `nick` (nickname, 24h), `curse @user` (silly role, 1h).", inline=False)
+        embed.add_field(name="`?rank [user]` / `?levels`", value="Your level, XP and rank / the XP leaderboard.", inline=False)
+        embed.add_field(name="`?levelroles`", value="Shows the roles given at certain levels.", inline=False)
+        embed.add_field(name="`?trivia [topic]` / `?triviatop`", value="AI trivia with answer buttons. Correct answers earn coins.", inline=False)
+        embed.add_field(name="`?giveaway <duration> <winners> <prize>`", value="[Mods] Starts a giveaway. Also `?gend <message_id>` and `?greroll <message_id>`.", inline=False)
+        embed.add_field(name="`?setstarboard #channel [threshold]` / `?disablestarboard`", value="[Mods] Messages with enough ⭐ reactions get reposted to a hall-of-fame channel.", inline=False)
+        embed.add_field(name="`?levelrole <level> @role` / `?removelevelrole <level>`", value="[Admins] Give a role automatically at a level.", inline=False)
+        embed.add_field(name="`?addcoins @user <n>` / `?takecoins @user <n>`", value="[Mods] Adjust someone's coins.", inline=False)
+        return embed
+
+    def get_pack3_page(self, embed):
+        embed.title = "🛡️ Extra Moderation & Support"
+        embed.description = "Auto-moderation, raid protection, notes, tickets and appeals."
+        embed.add_field(name="`?automod on|off|status`", value="Deletes invite links, mass mentions and excessive caps, with a warning each time (every 3rd warning = 1 hour timeout). Fine-tune with `?automod invites on|off`, `?automod caps on|off`, `?automod mentions <n|off>`.", inline=False)
+        embed.add_field(name="`?antiraid on|off|status [joins] [seconds]` / `?raidend`", value="If that many accounts join that fast, verification level is raised and mods are alerted. Auto-ends after 15 minutes, or end it yourself with `?raidend`.", inline=False)
+        embed.add_field(name="`?note @user <text>` / `?notes @user` / `?delnote @user <n>`", value="Private mod notes on a member.", inline=False)
+        embed.add_field(name="`?ticketsetup #channel [@support_role]`", value="[Admins] Posts an Open Ticket button. Tickets are private channels, and a transcript is saved to mod-log when closed.", inline=False)
+        embed.add_field(name="`?appeal [server_id] <message>`", value="Jailed or timed-out members can appeal (in the jail channel or via DM). Mods get Approve/Deny buttons in mod-log.", inline=False)
         return embed
 
     def get_owner_page(self, embed):
