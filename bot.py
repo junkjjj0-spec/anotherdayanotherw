@@ -9966,6 +9966,49 @@ async def _pack3_on_ready():
     bot.add_view(TicketCloseView())
     bot.add_view(AppealView())
 
+# --------------------------------------------------------
+# 📣 ?active -- OWNER-ONLY: PING THE TOP 10 MOST ACTIVE MEMBERS  (ACTIVE_CMD_INSTALLED)
+# --------------------------------------------------------
+ACTIVE_PING_LINES = [
+    "The chat is looking a little sleepy... wake it up! 😴➡️🔥",
+    "You're the most active people here, so it's on you: get the chat moving! 💬",
+    "Chat's dead without you. Say something, anything! 🗣️",
+    "Calling all top chatters, the server needs your energy right now! ⚡",
+]
+
+@bot.command(name="active", help="[Owner only] Pings the top 10 most active members this week and asks them to get the chat going.")
+@commands.guild_only()
+async def active_ping(ctx):
+    if ctx.author.name != BOT_TOGGLE_ALLOWED_USERNAME:
+        return await ctx.send("❌ You're not permitted to use this command.")
+
+    counts = message_counts.get(str(ctx.guild.id), {})
+    ranked = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)
+
+    top_members = []
+    for uid_str, count in ranked:
+        member = ctx.guild.get_member(int(uid_str))
+        if member is None or member.bot:
+            continue
+        top_members.append((member, count))
+        if len(top_members) >= 10:
+            break
+
+    if not top_members:
+        return await ctx.send("📭 No message activity has been tracked yet this week, so there's nobody to ping.")
+
+    lines = [f"{i}. {member.mention} ({count} messages)" for i, (member, count) in enumerate(top_members, 1)]
+    text = (
+        f"📣 **Top {len(top_members)} most active members this week**\n"
+        + "\n".join(lines)
+        + f"\n\n{random.choice(ACTIVE_PING_LINES)}"
+    )
+    try:
+        await ctx.message.delete()
+    except Exception:
+        pass
+    await ctx.send(text, allowed_mentions=discord.AllowedMentions(users=[m for m, _ in top_members]))
+
 class HelpView(ui.View):
     def __init__(self, bot, author):
         super().__init__(timeout=300)
@@ -10248,6 +10291,7 @@ class HelpView(ui.View):
         embed.add_field(name="`?block @user` / `?unblock @user` / `?blocklist`", value="[**kanjuubarfiiiii only**] Blocks a user from every feature of this bot, in every server, until unblocked. Works on anyone, including server owners.", inline=False)
         embed.add_field(name="`?worstpfp @user` / `?removeworstpfp @user`", value="[**kanjuubarfiiiii only**] Flags a user so `?rate` on their avatar always gives 0/10.", inline=False)
         embed.add_field(name="`?stickto @user` / `?unstick @user` / `?stucklist`", value="[**kanjuubarfiiiii only**] Restricts a user to only this bot in this server (other bots' slash commands/apps blocked, their prefix commands deleted) and randomly roasts them while they're active.", inline=False)
+        embed.add_field(name="`?active`", value="[**kanjuubarfiiiii only**] Pings the top 10 most active members this week and asks them to get the chat going.", inline=False)
         return embed
 
     def get_bot_identity_page(self, embed):
