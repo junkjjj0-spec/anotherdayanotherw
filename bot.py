@@ -10009,6 +10009,333 @@ async def active_ping(ctx):
         pass
     await ctx.send(text, allowed_mentions=discord.AllowedMentions(users=[m for m, _ in top_members]))
 
+# --------------------------------------------------------
+# 🎬 ?clonesvr -- REBUILD A SERVER LAYOUT FROM A SCREEN RECORDING  (CLONE_SVR_INSTALLED)
+# --------------------------------------------------------
+# Gemini watches the recording and returns the visible structure as JSON. This
+# is a best-effort READ of what's on screen, not a true copy: it can't see
+# permissions, hidden channels, messages, emoji/sticker images, bots or
+# settings, and it can misread stylized fonts or miss channels you scrolled
+# past too fast. It only ADDS things (skips names that already exist).
+CLONE_MAX_VIDEO_BYTES = 100 * 1024 * 1024
+CLONE_INLINE_LIMIT = 15 * 1024 * 1024
+CLONE_MAX_CHANNELS = 150
+CLONE_MAX_CATEGORIES = 25
+CLONE_MAX_ROLES = 30
+CLONE_CHANNEL_TYPES = ("text", "voice", "announcement", "forum", "stage")
+CLONE_TYPE_ICONS = {"text": "#", "voice": "🔊", "announcement": "📢", "forum": "💬", "stage": "🎙️"}
+
+CLONE_PROMPT = (
+    "You are analyzing a screen recording of a Discord server (its channel list and possibly its role list). "
+    "Extract the server structure EXACTLY as it appears on screen. Reply with STRICT JSON only, no markdown, matching:\n"
+    '{"server_name": "string or null", '
+    '"uncategorized": [{"name": "string", "type": "text|voice|announcement|forum|stage"}], '
+    '"categories": [{"name": "string", "channels": [{"name": "string", "type": "text|voice|announcement|forum|stage"}]}], '
+    '"roles": [{"name": "string", "color": "#RRGGBB or null"}], '
+    '"notes": "short string about anything unclear or probably missing"}\n\n'
+    "Rules: copy every name character-for-character, including emojis, decorative unicode letters and separators "
+    "(like ・ | ┃ »). Do not translate, fix, or normalize names. Decide channel type from its icon: # = text, "
+    "speaker = voice, megaphone = announcement, forum icon = forum, stage icon = stage. Keep the on-screen order "
+    "from top to bottom, and merge repeated frames of the same list so nothing is duplicated. Categories are the "
+    "collapsible headers. Only include roles if a role/member list is actually visible, with an approximate color. "
+    "Include ONLY what you can actually see, never invent or guess channels. If a name is partly unreadable, make "
+    "your best attempt and mention it in notes."
+)
+
+def _gemini_video_to_json(video_bytes: bytes, mime_type: str) -> str:
+    import time as _time  # the module-level name `time` is datetime.time in this file
+    if gemini_client is None or genai_types is None:
+        raise RuntimeError("Gemini client is not configured. Check that GEMINI_API_KEY is set correctly.")
+    config = genai_types.GenerateContentConfig(response_mime_type="application/json", temperature=0.1)
+    uploaded = None
+    try:
+        if len(video_bytes) <= CLONE_INLINE_LIMIT:
+            contents = [genai_types.Part.from_bytes(data=video_bytes, mime_type=mime_type), CLONE_PROMPT]
+        else:
+            uploaded = gemini_client.files.upload(file=io.BytesIO(video_bytes), config=genai_types.UploadFileConfig(mime_type=mime_type))
+            deadline = _time.time() + 240
+            while uploaded.state is not None and uploaded.state.name == "PROCESSING":
+                if _time.time() > deadline:
+                    raise TimeoutError("Gemini took too long to process the video.")
+                _time.sleep(3)
+                uploaded = gemini_client.files.get(name=uploaded.name)
+            if uploaded.state is not None and uploaded.state.name == "FAILED":
+                raise RuntimeError("Gemini couldn't process that video file.")
+            contents = [uploaded, CLONE_PROMPT]
+        response = gemini_client.models.generate_content(model=GEMINI_MODEL, contents=contents, config=config)
+        return response.text
+    finally:
+        if uploaded is not None:
+            try:
+                gemini_client.files.delete(name=uploaded.name)
+            except Exception:
+                pass
+
+def _clean_clone_name(raw, kind: str) -> Optional[str]:
+    name = str(raw or "").strip()
+    if not name:
+        return None
+    if kind != "voice" and kind != "stage":
+        name = re.sub(r"\s+", "-", name)
+    return name[:100]
+
+def _clean_clone_channel(item) -> Optional[dict]:
+    if not isinstance(item, dict):
+        return None
+    kind = str(item.get("type", "text")).lower().strip()
+    if kind not in CLONE_CHANNEL_TYPES:
+        kind = "text"
+    name = _clean_clone_name(item.get("name"), kind)
+    return {"name": name, "type": kind} if name else None
+
+def parse_clone_blueprint(raw: str) -> dict:
+    data = json.loads(strip_json_fence(raw))
+    total = 0
+    uncategorized, categories, roles = [], [], []
+    seen = set()
+    for item in data.get("uncategorized", []) or []:
+        ch = _clean_clone_channel(item)
+        if ch and (None, ch["name"]) not in seen and total < CLONE_MAX_CHANNELS:
+            seen.add((None, ch["name"]))
+            uncategorized.append(ch)
+            total += 1
+    for cat in (data.get("categories", []) or [])[:CLONE_MAX_CATEGORIES]:
+        if not isinstance(cat, dict):
+            continue
+        cat_name = str(cat.get("name") or "").strip()[:100]
+        if not cat_name:
+            continue
+        channels = []
+        for item in (cat.get("channels", []) or [])[:50]:
+            ch = _clean_clone_channel(item)
+            if ch and (cat_name, ch["name"]) not in seen and total < CLONE_MAX_CHANNELS:
+                seen.add((cat_name, ch["name"]))
+                channels.append(ch)
+                total += 1
+        categories.append({"name": cat_name, "channels": channels})
+    for r in (data.get("roles", []) or [])[:CLONE_MAX_ROLES]:
+        if not isinstance(r, dict):
+            continue
+        name = str(r.get("name") or "").strip()[:100]
+        if not name or name.lower() == "@everyone":
+            continue
+        color = None
+        match = re.fullmatch(r"#?([0-9a-fA-F]{6})", str(r.get("color") or "").strip())
+        if match:
+            color = int(match.group(1), 16)
+        roles.append({"name": name, "color": color})
+    server_name = str(data.get("server_name") or "").strip()[:100] or None
+    return {
+        "server_name": server_name, "uncategorized": uncategorized, "categories": categories,
+        "roles": roles, "notes": str(data.get("notes") or "")[:500], "total_channels": total,
+    }
+
+def clone_preview_text(bp: dict) -> str:
+    lines = [f"{CLONE_TYPE_ICONS[ch['type']]} {ch['name']}" for ch in bp["uncategorized"]]
+    for cat in bp["categories"]:
+        lines.append(f"\n📁 **{cat['name']}**")
+        for ch in cat["channels"]:
+            lines.append(f"  {CLONE_TYPE_ICONS[ch['type']]} {ch['name']}")
+    if bp["roles"]:
+        lines.append("\n🎭 **Roles:** " + ", ".join(r["name"] for r in bp["roles"]))
+    return truncate_text("\n".join(lines).strip(), 3800)
+
+async def _clone_call(factory, label: str, failed: list):
+    delay = 2.0
+    for attempt in range(1, 5):
+        try:
+            return await factory()
+        except discord.Forbidden:
+            failed.append((label, "missing permission"))
+            return None
+        except discord.HTTPException as e:
+            if e.status == 429 and attempt < 4:
+                await asyncio.sleep((getattr(e, "retry_after", None) or delay) + 0.5)
+                delay *= 2
+                continue
+            failed.append((label, f"Discord error ({e.status})"))
+            return None
+        except Exception as e:
+            failed.append((label, str(e)[:100]))
+            return None
+    return None
+
+async def _clone_make_channel(guild: discord.Guild, category, item: dict, failed: list):
+    kind, name = item["type"], item["name"]
+    kwargs = {"category": category, "reason": "?clonesvr"}
+    if kind == "voice":
+        return await _clone_call(lambda: guild.create_voice_channel(name, **kwargs), f"voice: {name}", failed)
+    # Community-only types: try the real thing first, fall back to the closest normal type.
+    try:
+        if kind == "announcement":
+            return await guild.create_text_channel(name, news=True, **kwargs)
+        if kind == "stage":
+            return await guild.create_stage_channel(name, **kwargs)
+        if kind == "forum":
+            return await guild.create_forum(name, **kwargs)
+    except Exception:
+        pass
+    if kind == "stage":
+        return await _clone_call(lambda: guild.create_voice_channel(name, **kwargs), f"voice: {name}", failed)
+    return await _clone_call(lambda: guild.create_text_channel(name, **kwargs), f"text: {name}", failed)
+
+async def run_clone(guild: discord.Guild, bp: dict, icon_bytes, rename: bool, channel, invoker):
+    failed = []
+    created = skipped = roles_made = 0
+    status = await channel.send("⚙️ Building the server layout...")
+
+    for r in bp["roles"]:
+        if discord.utils.get(guild.roles, name=r["name"]):
+            continue
+        color = discord.Color(r["color"]) if r["color"] is not None else discord.Color.default()
+        role = await _clone_call(lambda r=r, color=color: guild.create_role(name=r["name"], color=color, reason="?clonesvr"), f"role: {r['name']}", failed)
+        if role:
+            roles_made += 1
+        await asyncio.sleep(0.8)
+
+    for item in bp["uncategorized"]:
+        if discord.utils.get(guild.channels, name=item["name"]):
+            skipped += 1
+            continue
+        if await _clone_make_channel(guild, None, item, failed):
+            created += 1
+        await asyncio.sleep(0.8)
+
+    for index, cat in enumerate(bp["categories"], 1):
+        category = discord.utils.get(guild.categories, name=cat["name"])
+        if category is None:
+            category = await _clone_call(lambda cat=cat: guild.create_category(cat["name"], reason="?clonesvr"), f"category: {cat['name']}", failed)
+            await asyncio.sleep(0.8)
+        if category is None:
+            continue
+        for item in cat["channels"]:
+            if discord.utils.get(category.channels, name=item["name"]):
+                skipped += 1
+                continue
+            if await _clone_make_channel(guild, category, item, failed):
+                created += 1
+            await asyncio.sleep(0.8)
+        try:
+            await status.edit(content=f"⚙️ Building... {index}/{len(bp['categories'])} categories done ({created} channels created).")
+        except Exception:
+            pass
+
+    edits = {}
+    if icon_bytes:
+        edits["icon"] = icon_bytes
+    if rename and bp["server_name"]:
+        edits["name"] = bp["server_name"]
+    if edits:
+        try:
+            await guild.edit(reason="?clonesvr", **edits)
+        except discord.Forbidden:
+            failed.append(("server icon/name", "missing Manage Server permission"))
+        except Exception as e:
+            failed.append(("server icon/name", str(e)[:100]))
+
+    lines = [f"✅ **Done.** Created **{created}** channel(s) and **{roles_made}** role(s); skipped {skipped} that already existed."]
+    if edits:
+        applied = [w for w, ok in (("icon", "icon" in edits), ("name", "name" in edits)) if ok]
+        lines.append("🖼️ Also updated the server " + " and ".join(applied) + ".")
+    if failed:
+        lines.append(f"\n⚠️ **{len(failed)} item(s) failed:**\n" + "\n".join(f"• {label}: {reason}" for label, reason in failed[:10]))
+        lines.append("If these are rate limits, wait a couple of minutes and run it again. It skips anything that already exists.")
+    lines.append("\nℹ️ This copies names, types and order only. Permissions, messages, emojis, stickers and bots aren't copied, so review the result.")
+    try:
+        await status.edit(content="\n".join(lines))
+    except Exception:
+        await channel.send("\n".join(lines))
+    await send_mod_log(guild, "Server Layout Cloned", f"Run by {invoker.mention}: {created} channels, {roles_made} roles, {len(failed)} failures.", invoker)
+
+class CloneConfirmView(ui.View):
+    def __init__(self, author_id: int, blueprint: dict, icon_bytes, rename: bool):
+        super().__init__(timeout=180)
+        self.author_id = author_id
+        self.blueprint = blueprint
+        self.icon_bytes = icon_bytes
+        self.rename = rename
+        self.message = None
+        self.used = False
+
+    async def on_timeout(self):
+        if self.used:
+            return
+        for child in self.children:
+            child.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(content="⌛ Expired. Run `?clonesvr` again if you still want it.", view=self)
+            except Exception:
+                pass
+
+    @ui.button(label="Build it", style=discord.ButtonStyle.success, emoji="✅")
+    async def confirm(self, interaction: Interaction, button: ui.Button):
+        if interaction.user.id != self.author_id:
+            return await interaction.response.send_message("This isn't your request.", ephemeral=True)
+        self.used = True
+        for child in self.children:
+            child.disabled = True
+        await interaction.response.edit_message(view=self)
+        self.stop()
+        await run_clone(interaction.guild, self.blueprint, self.icon_bytes, self.rename, interaction.channel, interaction.user)
+
+    @ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: Interaction, button: ui.Button):
+        if interaction.user.id != self.author_id:
+            return await interaction.response.send_message("This isn't your request.", ephemeral=True)
+        self.used = True
+        for child in self.children:
+            child.disabled = True
+        await interaction.response.edit_message(content="❌ Cancelled. Nothing was created.", view=self)
+        self.stop()
+
+@bot.command(name="clonesvr", usage="[rename] (attach a screen recording; optionally also attach an image for the server icon)", help="[Admins only] Reads a screen recording of a server and rebuilds its channel/category/role layout here. Add `rename` to also use the detected server name.")
+@commands.has_permissions(administrator=True)
+@commands.bot_has_permissions(manage_channels=True, manage_roles=True)
+@commands.guild_only()
+async def clone_server(ctx, rename: str = None):
+    video = next((a for a in ctx.message.attachments if (a.content_type or "").startswith("video/") or a.filename.lower().endswith((".mp4", ".mov", ".webm", ".mkv", ".avi"))), None)
+    icon_attachment = next((a for a in ctx.message.attachments if (a.content_type or "").startswith("image/")), None)
+    if video is None:
+        return await ctx.send(
+            "❌ Attach a **screen recording** of the server with this command. Tips for a good result:\n"
+            "• Record slowly and scroll through the **whole channel list**, pausing on each section.\n"
+            "• Expand every category first so the channels are visible.\n"
+            "• Optionally also show the role list, and attach an image too if you want it used as the server icon.\n"
+            "• Add `rename` to the command to also use the detected server name: `?clonesvr rename`"
+        )
+    if video.size > CLONE_MAX_VIDEO_BYTES:
+        return await ctx.send(f"❌ That video is too big ({video.size // (1024 * 1024)} MB). The limit is {CLONE_MAX_VIDEO_BYTES // (1024 * 1024)} MB.")
+    if gemini_client is None or genai_types is None:
+        return await ctx.send("❌ The AI vision service isn't configured (GEMINI_API_KEY is missing).")
+
+    mime = video.content_type or {"mp4": "video/mp4", "mov": "video/quicktime", "webm": "video/webm", "mkv": "video/x-matroska", "avi": "video/x-msvideo"}.get(video.filename.rsplit(".", 1)[-1].lower(), "video/mp4")
+    status = await ctx.send("🎬 Watching the recording... this can take a minute or two.")
+    try:
+        video_bytes = await video.read()
+        icon_bytes = await icon_attachment.read() if icon_attachment else None
+        raw = await asyncio.to_thread(_gemini_video_to_json, video_bytes, mime)
+        blueprint = parse_clone_blueprint(raw)
+    except Exception as e:
+        print(f"🚨 ?clonesvr failed: {e}")
+        return await status.edit(content=f"❌ I couldn't read that recording: `{truncate_text(str(e), 200)}`\nTry a slower, clearer recording of the channel list.")
+
+    if blueprint["total_channels"] == 0:
+        return await status.edit(content="❌ I couldn't make out any channels in that recording. Record slower, expand all categories, and make sure the channel list is clearly visible.")
+
+    embed = discord.Embed(title="🎬 Here's what I found", description=clone_preview_text(blueprint), color=discord.Color.blurple())
+    embed.add_field(name="Summary", value=f"{len(blueprint['categories'])} categories, {blueprint['total_channels']} channels, {len(blueprint['roles'])} roles", inline=False)
+    if blueprint["server_name"]:
+        embed.add_field(name="Detected server name", value=blueprint["server_name"] + ("" if rename else " (not applied, add `rename` to use it)"), inline=False)
+    if icon_bytes:
+        embed.add_field(name="Server icon", value="Your attached image will be set as the icon.", inline=False)
+    if blueprint["notes"]:
+        embed.add_field(name="⚠️ AI notes", value=truncate_text(blueprint["notes"], 500), inline=False)
+    embed.set_footer(text="Names may be misread, so check this list. Only adds things, never deletes. Press Build it to create it.")
+    view = CloneConfirmView(ctx.author.id, blueprint, icon_bytes, bool(rename and rename.lower() == "rename"))
+    await status.edit(content=None, embed=embed, view=view)
+    view.message = status
+
 class HelpView(ui.View):
     def __init__(self, bot, author):
         super().__init__(timeout=300)
@@ -10038,7 +10365,7 @@ class HelpView(ui.View):
             self.get_server_config_page,
             self.get_pack3_page,
         ]
-        admin_pages = [self.get_bot_identity_page]
+        admin_pages = [self.get_bot_identity_page, self.get_clone_page]
         owner_pages = [self.get_owner_page]
 
         perms = getattr(author, "guild_permissions", None)
@@ -10281,6 +10608,13 @@ class HelpView(ui.View):
         embed.add_field(name="`?note @user <text>` / `?notes @user` / `?delnote @user <n>`", value="Private mod notes on a member.", inline=False)
         embed.add_field(name="`?ticketsetup #channel [@support_role]`", value="[Admins] Posts an Open Ticket button. Tickets are private channels, and a transcript is saved to mod-log when closed.", inline=False)
         embed.add_field(name="`?appeal [server_id] <message>`", value="Jailed or timed-out members can appeal (in the jail channel or via DM). Mods get Approve/Deny buttons in mod-log.", inline=False)
+        return embed
+
+    def get_clone_page(self, embed):
+        embed.title = "🎬 Server Cloner (Admins only)"
+        embed.description = "Rebuild a server's layout from a screen recording."
+        embed.add_field(name="`?clonesvr [rename]` (attach a video)", value="Gemini watches a screen recording of a server (scroll through the whole channel list with categories expanded) and extracts categories, channels (types, emojis, decorative names) and roles. You get a preview, then press **Build it**. Attach an image too to set it as the server icon; add `rename` to also use the detected name.", inline=False)
+        embed.add_field(name="Limits", value="It copies names, types and order only, as a best-effort read of the video. Permissions, messages, emojis, stickers and bots aren't copied, stylized fonts can be misread, and it only adds (never deletes).", inline=False)
         return embed
 
     def get_owner_page(self, embed):
